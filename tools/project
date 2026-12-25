@@ -90,8 +90,13 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     def check_bin(name: str, ver_cmd: list[str]) -> dict[str, Any]:
         path = shutil.which(name)
         if not path:
+            cargo_bin = Path.home() / ".cargo" / "bin" / name
+            if cargo_bin.exists():
+                path = str(cargo_bin)
+        if not path:
             return {"status": "MISSING", "path": None, "version": None}
-        rc, out, err = run_cmd(ver_cmd)
+        actual_cmd = [path, *ver_cmd[1:]]
+        rc, out, err = run_cmd(actual_cmd)
         ver = (out or err).splitlines()[0] if (out or err) else "unknown"
         return {"status": "OK" if rc == 0 else "ERROR", "path": path, "version": ver}
 
