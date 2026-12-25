@@ -1,0 +1,232 @@
+# HarborTerm — 受保护验收清单与门槛（acceptance/manifest.yaml）
+# 警告：本文件为受保护验收基线，普通功能实现 Agent 严禁修改阈值、删除用例或放宽门禁。
+schema_version: "1.0"
+contract_revision: "v3.0"
+project: "HarborTerm"
+license: "Apache-2.0"
+
+supported_platforms:
+  v1_primary:
+    os_min: "macOS 15"
+    arch: "arm64"
+    distribution: "Developer ID signed & notarized DMG (GitHub Releases)"
+  v1_excluded:
+    - "x86_64 (Intel)"
+    - "Mac App Store"
+
+verdict_states:
+  - PASS
+  - FAIL
+  - NOT_RUN
+  - BLOCKED
+  - UNSUPPORTED
+  - INCONCLUSIVE
+
+evidence_required_fields:
+  - test_id
+  - contract_revision
+  - source_commit
+  - acceptance_revision
+  - fixture_revision
+  - environment
+  - result
+  - attempts
+  - metrics
+  - artifacts
+
+# ---------------------------------------------------------------------------
+# M0: 技术、X11 与自动化可行性验证（架构冻结前门禁）
+# ---------------------------------------------------------------------------
+milestones:
+  M0:
+    exit_states:
+      - M0_ENGINEERING_READY
+      - M0_DISTRIBUTION_READY
+    required_adrs:
+      - ADR-001-ui-framework
+      - ADR-002-ssh-transport
+      - ADR-003-sftp-commit-policy
+      - ADR-004-terminal-flow-control
+      - ADR-005-macos-automation
+      - ADR-006-release-security
+      - ADR-007-supported-platforms
+      - ADR-008-x11-xquartz-strategy
+
+    work_packages:
+      M0-0_foundation:
+        description: "环境锁定、统一 ./tools/project 入口、隔离 OpenSSH 测试服务端矩阵"
+        gates:
+          - id: F01
+            name: "干净检出可重复构建（三次一致，零个人凭据读取）"
+            required: true
+          - id: F02
+            name: "隔离 sshd / 跳板 / PAM / X11 测试夹具可启停且零残留"
+            required: true
+          - id: F03
+            name: "失败用例自动产出脱敏机器可读证据"
+            required: true
+
+      M0-A_ui_terminal:
+        description: "Tauri v2 + xterm.js + 本地 PTY 原型（双标签+双分屏）"
+        gates:
+          - id: UI01
+            name: "本地 PTY 输入/输出/resize/关闭闭环"
+            required: true
+          - id: UI02
+            name: "真实系统中文拼音 IME（组合/提交/取消，零吞字零重复零误发 Enter）"
+            required: true
+          - id: UI03
+            name: "标签切换与双分屏焦点隔离（无串输入）"
+            required: true
+          - id: UI04
+            name: "128 MiB 连续输出完整消费（字节统计与校验和一致，UTF-8/ANSI 跨块无损）"
+            required: true
+          - id: UI05
+            name: "Ctrl+C 在 1s 内终止刷屏进程"
+            required: true
+          - id: UI06
+            name: "后台标签恢复与 WebGL 丢失降级至默认渲染器仍可操作"
+            required: true
+          - id: UI07
+            name: "原生菜单与快捷键（Cmd+C/V、Ctrl+C、Option）无不可规避冲突"
+            required: true
+        performance_thresholds:
+          single_pane_throughput_mib_s_min: 5.0
+          interactive_echo_p95_ms_max: 50
+          min_samples_per_percentile: 1000
+          min_independent_runs: 3
+
+      M0-B_ssh_and_x11:
+        description: "相同隔离 OpenSSH 服务端矩阵公平对照 Route B (russh-first) vs Route A (OpenSSH-first) + X11 专项"
+        functional_security_gates:
+          - { id: B01, name: "首次连接主机指纹确认（确认前无认证，拒绝即终止）", severity: P0 }
+          - { id: B02, name: "已信任主机无重复弹窗", severity: P1 }
+          - { id: B03, name: "已知主机密钥变更强制阻断且零文件操作", severity: P0 }
+          - { id: B04, name: "HostTrustStore 不可读时明确失败（不降级为 Unknown）", severity: P0 }
+          - { id: B05, name: "密码认证（成功/错误/取消状态明确）", severity: P1 }
+          - { id: B06, name: "加密私钥解密（正确/错误口令/取消）", severity: P1 }
+          - { id: B07, name: "SSH Agent 本地签名（选定预期身份且无意外 Agent Forwarding）", severity: P0 }
+          - { id: B08, name: "Keyboard-interactive（单轮/多轮/多提示/零提示/echo 遵守 RFC 4256）", severity: P1 }
+          - { id: B09, name: "PublicKey + OTP 部分成功后串联认证", severity: P1 }
+          - { id: B10, name: "单跳 ProxyJump（跳板与目标分别信任与认证）", severity: P0 }
+          - { id: B11, name: "跳板机密钥变更阻断目标连接建立", severity: P0 }
+          - { id: B12, name: "SFTP 自动联动无额外目标认证且绑定原 ConnectionEpoch", severity: P0 }
+          - { id: B13, name: "远端禁用 SFTP 时终端仍可用且文件面板明确 Degraded", severity: P1 }
+          - { id: B14, name: "sshd MaxSessions=1 明确降级提示，不隐式另建登录", severity: P1 }
+          - { id: B15, name: "断线瞬间打开 SFTP 禁止隐式二次握手或重新认证", severity: P0 }
+          - { id: B16, name: "两台同名内网主机连接、信任与文件任务完全隔离", severity: P0 }
+          - { id: B17, name: "认证中取消在 deadline 内彻底终止", severity: P1 }
+          - { id: B18, name: "重连后旧 ConnectionEpoch 异步事件全部丢弃", severity: P0 }
+          - { id: B19, name: "Shell 主动 exit 正常清理，无与 SFTP 互相等待死锁", severity: P1 }
+          - { id: B20, name: "网络/进程突断后传输状态可解释，绝不静默报成功", severity: P0 }
+          - { id: B21, name: "SSH rekey 期间终端与 SFTP 正常继续且信任策略生效", severity: P1 }
+          - { id: B22, name: "特殊文件名（空格/中文/Emoji/换行/非 UTF-8 原始字节）操作身份准确", severity: P1 }
+          - { id: B23, name: "测试秘密在日志、SQLite 与验收报告中零泄漏", severity: P0 }
+          - { id: B24, name: "SSH config 白名单导入不执行 Match exec / ProxyCommand / LocalCommand", severity: P0 }
+
+        x11_near_term_gates:
+          description: "因 X11 (Linux GUI / EDA) 为用户确认的近期刚需，M0-B 必须实测并纳入底座裁决"
+          gates:
+            - { id: X01, name: "本地 XQuartz 与 DISPLAY 探测（缺失时明确降级不阻断 SSH/SFTP）", severity: P1 }
+            - { id: X02, name: "随机代理 MIT-MAGIC-COOKIE-1 生成与认证替换（不暴露本机真实 Cookie）", severity: P0 }
+            - { id: X03, name: "真实远端 Linux GUI 程序（非仅 xclock）启动、菜单/输入/剪贴板与可接受交互延迟", severity: P1 }
+            - { id: X04, name: "单跳 ProxyJump 环境下 X11 转发正常工作", severity: P1 }
+            - { id: X05, name: "会话关闭或重连后立即清理代理 Cookie 并拒绝残留 X11 入站通道", severity: P0 }
+
+        performance_stability_gates:
+          - { id: P01, name: "空载 PTY 回显延迟", target: "p95 <= 50 ms" }
+          - { id: P02, name: "文件上传并发下 PTY 交互回显", target: "p95 <= 100 ms, p99 <= 250 ms, 吞吐 >= 基线 50%" }
+          - { id: P03, name: "文件下载并发下 PTY 交互回显", target: "p95 <= 100 ms, p99 <= 250 ms, 吞吐 >= 基线 50%" }
+          - { id: P04, name: "刷屏输出下 Ctrl+C 停止响应", target: "<= 1 s" }
+          - { id: P05, name: "活跃文件传输取消响应", target: "<= 2 s 进入明确取消/清理态" }
+          - { id: P06, name: "网络黑洞失联检测（5s keepalive x3）", target: "<= 25 s 进入失联态" }
+          - { id: P07, name: "普通断开资源回收", target: "<= 5 s" }
+          - { id: P08, name: "100 次连续连接与断开循环", target: "0 遗留进程与 socket，无持续内存泄漏" }
+          - { id: P09, name: "1 GiB 文件双向传输完整性", target: "SHA-256 一致" }
+          - { id: P10, name: "大文件常驻内存有界", target: "不随文件大小线性增长" }
+          - { id: P11, name: "多连接并发（4 活动终端 + 2 传输）", target: "0 串流、0 串身份" }
+          - { id: P12, name: "慢消费者暂停 10s 后恢复", target: "背压生效，无无限积压，恢复正常" }
+          - { id: P13, name: "M0 连续稳定性压测", target: "60 min 0 崩溃、无持续资源增长" }
+
+        route_a_specific_gates:
+          - { id: A01, name: "Master socket 消失后 Passenger 必败，零新目标连接", severity: P0 }
+          - { id: A02, name: "Master 被替换时拒绝错误 Master", severity: P0 }
+          - { id: A03, name: "双认证并发窗口零凭据/OTP 串用", severity: P0 }
+          - { id: A04, name: "stderr 持续输出不阻塞 SFTP 二进制 stdio", severity: P1 }
+          - { id: A05, name: "Shell exit 且 SFTP 活跃时无退出死锁", severity: P1 }
+          - { id: A06, name: "应用异常退出后可识别并安全清理本应用遗留资源", severity: P1 }
+          - { id: A07, name: "用户系统 ~/.ssh/config 含执行项时应用内部连接不执行", severity: P0 }
+          - { id: A08, name: "辅助程序（若有）在签名包内可正确启动", severity: P1 }
+
+        route_b_specific_gates:
+          - { id: R01, name: "Host Key 回调在初次与 rekey 均严格执行策略", severity: P0 }
+          - { id: R02, name: "多因素部分成功保留服务端允许的后续方法", severity: P1 }
+          - { id: R03, name: "SSH Agent 兼容（含受限密钥 session-bind 行为核验）", severity: P1 }
+          - { id: R04, name: "双层 ProxyJump 断开时内外 transport 资源全部回收", severity: P1 }
+          - { id: R05, name: "单 Channel 填满不导致永久性全连接死锁", severity: P0 }
+          - { id: R06, name: "SFTP subsystem 被拒绝时正确返回失败无死等", severity: P1 }
+          - { id: R07, name: "中止等待中的认证不遗留后台 future", severity: P1 }
+          - { id: R08, name: "加密后端与 crate 版本锁定，可重复构建", severity: P1 }
+
+      M0-C_automation_trust:
+        description: "证明自动化体系能捕获真实缺陷，消除假阳性"
+        gates:
+          - id: C01
+            name: "真实终端闭环（关闭本地回显，随机挑战变换校验，且另一 Pane 无串出）"
+            required_consecutive_cold_runs: 3
+          - id: C02
+            name: "真实文件闭环（上传→独立服务端校验→下载→独立比对）"
+            required_consecutive_cold_runs: 3
+          - id: C03
+            name: "反例故障检测（错误代次/错误焦点/无 SFTP/断链/损坏/无 ACK 均触发受保护测试 FAIL）"
+            required: true
+
+      M0-D_packaging_signing:
+        d1_engineering_required:
+          - "Release 构建成功产出 .app"
+          - "本地签名与结构校验通过，Finder 可独立启动"
+          - "生产包零 e2e-test / WebDriver 残留"
+          - "无多余 entitlements"
+        d2_distribution_required:
+          - "Developer ID 签名 + Hardened Runtime"
+          - "DMG 签名、Apple 公证 Accepted、Staple 校验通过"
+          - "干净 macOS（带 quarantine 属性）安装与离线首次启动通过"
+
+  # -------------------------------------------------------------------------
+  # M1 - M6 里程碑摘要门禁
+  # -------------------------------------------------------------------------
+  M1:
+    name: "真实 SSH + SFTP 最小纵向闭环"
+    required:
+      - "Agent 全自动完成：建 Profile → 主机指纹验证 → 登录 → 远端命令 → SFTP 浏览/上传/下载/校验 → 退出零残留"
+      - "基础 SQLite schema 迁移与恢复单测 PASS"
+  M2:
+    name: "连接可靠性与认证完整性"
+    required:
+      - "M0-B 全部功能安全矩阵在生产引擎上 PASS"
+      - "Keychain 托管、~/.ssh/config 白名单导入、睡眠恢复、凭据零泄漏 PASS"
+  M3:
+    name: "终端工作区与 macOS 精品交互"
+    required:
+      - "本地 Shell、多标签、双分屏、终端搜索、多行粘贴保护、原生菜单与快捷键 PASS"
+      - "真实中文 IME 实机验收 PASS"
+      - "浅色/深色三大基准页面视觉回归 PASS"
+  M4:
+    name: "会话管理与 SFTP 完整体验（Alpha）"
+    required:
+      - "10,000 目录项浏览、本地大小写/Unicode 冲突、磁盘满/权限拒绝/断网故障注入 PASS"
+      - "OSC 7 伪造与嵌套 SSH 安全防错测试（错误主机切换次数 = 0）"
+      - "Finder 拖入上传实机闭环 PASS"
+  M5:
+    name: "远程编辑与数据完整性（条件交付）"
+    conditional_feature_flag: "remote_edit_explicit_overwrite"
+    required_to_enable:
+      - "本地副本/外部编辑器/显式回传/版本检查/冲突阻断/CommitOutcomeUnknown 恢复全绿"
+      - "故障注入测试零静默覆盖、零不可恢复数据丢失"
+  M6:
+    name: "V1.0 发行工程与稳定性"
+    required:
+      - "P0 缺陷 = 0，未解决核心 P1 = 0"
+      - "8 小时连续稳定性压测 PASS"
+      - "SBOM、Apache-2.0 依赖许可证审计、安全公告扫描 PASS"
+      - "D2 正式签名、公证、Staple 与干净环境安装验收 PASS，发布 DMG 哈希一致"

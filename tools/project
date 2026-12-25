@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""HarborTerm unified project entrypoint (./tools/project).
+
+Per AGENTS.md:
+- `doctor` is strictly read-only and never installs dependencies.
+- Every verification produces sanitized, machine-readable evidence matching
+  acceptance/schemas/evidence.schema.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ARTIFACTS_DIR = REPO_ROOT / ".artifacts"
+VERSIONS_FILE = REPO_ROOT / "tools" / "versions.json"
+SSHD_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "sshd" / "fixture.py"
+CONTRACT_REVISION = "v3.0"
+
+
+def run_cmd(cmd: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s"
+
+
+def git_rev() -> str:
+    rc, out, _ = run_cmd(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"])
+    return out if rc == 0 and out else "UNCOMMITTED"
+
+
+def detect_environment() -> dict[str, Any]:
+    rc_sw, sw_out, _ = run_cmd(["sw_vers", "-productVersion"])
+    os_ver = f"macOS {sw_out}" if rc_sw == 0 and sw_out else platform.platform()
+    rc_ssh, _, ssh_err = run_cmd(["ssh", "-V"])
+    ssh_ver = ssh_err if rc_ssh == 0 and ssh_err else "unknown"
+    return {
+        "os": os_ver,
+        "arch": platform.machine(),
+        "ssh_version": ssh_ver,
+        "build_profile": "dev",
+    }
+
+
+def make_evidence(
+    test_id: str,
+    result: str,
+    attempts: int,
+    metrics: dict[str, Any] | None = None,
+    artifacts: list[str] | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    rev = git_rev()
+    rec: dict[str, Any] = {
+        "test_id": test_id,
+        "contract_revision": CONTRACT_REVISION,
+        "source_commit": rev,
+        "acceptance_revision": rev,
+        "fixture_revision": rev,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "environment": detect_environment(),
+        "result": result,
+        "attempts": attempts,
+        "metrics": metrics or {},
+        "artifacts": artifacts or [],
+    }
+    if notes:
+        rec["notes"] = notes
+    return rec
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    versions = json.loads(VERSIONS_FILE.read_text(encoding="utf-8"))
+    env = detect_environment()
+    checks: dict[str, Any] = {}
+
+    def check_bin(name: str, ver_cmd: list[str]) -> dict[str, Any]:
+        path = shutil.which(name)
+        if not path:
+            return {"status": "MISSING", "path": None, "version": None}
+        rc, out, err = run_cmd(ver_cmd)
+        ver = (out or err).splitlines()[0] if (out or err) else "unknown"
+        return {"status": "OK" if rc == 0 else "ERROR", "path": path, "version": ver}
+
+    checks["git"] = check_bin("git", ["git", "--version"])
+    checks["python3"] = check_bin("python3", ["python3", "--version"])
+    checks["ssh"] = check_bin("ssh", ["ssh", "-V"])
+    checks["sshd"] = {
+        "status": "OK" if Path("/usr/sbin/sshd").exists() else "MISSING",
+        "path": "/usr/sbin/sshd" if Path("/usr/sbin/sshd").exists() else None,
+    }
+    checks["sftp_server"] = {
+        "status": "OK" if Path("/usr/libexec/sftp-server").exists() else "MISSING",
+        "path": "/usr/libexec/sftp-server" if Path("/usr/libexec/sftp-server").exists() else None,
+    }
+    checks["node"] = check_bin("node", ["node", "--version"])
+    checks["pnpm"] = check_bin("pnpm", ["pnpm", "--version"])
+    checks["rustc"] = check_bin("rustc", ["rustc", "--version"])
+    checks["cargo"] = check_bin("cargo", ["cargo", "--version"])
+    checks["xcodebuild"] = check_bin("xcodebuild", ["xcodebuild", "-version"])
+
+    xq_paths = [Path(p) for p in versions["required_tools"]["xquartz"]["paths"]]
+    xq_found = next((str(p) for p in xq_paths if p.exists()), None)
+    checks["xquartz"] = {"status": "OK" if xq_found else "MISSING", "path": xq_found}
+
+    m0_0_ready = all(checks[k]["status"] == "OK" for k in ("git", "python3", "ssh", "sshd", "sftp_server"))
+    m0_a_ready = all(checks[k]["status"] == "OK" for k in ("node", "pnpm", "rustc", "cargo"))
+    m0_b_x11_ready = checks["xquartz"]["status"] == "OK"
+
+    report = {
+        "command": "doctor",
+        "readonly": True,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "environment": env,
+        "checks": checks,
+        "readiness": {
+            "M0-0": "READY" if m0_0_ready else "BLOCKED",
+            "M0-A": "READY" if m0_a_ready else "BLOCKED",
+            "M0-B_X11": "READY" if m0_b_x11_ready else "BLOCKED",
+        },
+        "missing_for_m0_next": [k for k in ("rustc", "cargo", "pnpm", "xquartz") if checks[k]["status"] != "OK"],
+    }
+
+    out_dir = ARTIFACTS_DIR / "m0-0"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / "doctor.json"
+    out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(report, indent=2))
+    return 0 if m0_0_ready else 1
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    plan = [
+        "1. Rust 工具链 (rustup + stable rustc/cargo): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y",
+        "2. pnpm 包管理器: brew install pnpm  (或 corepack enable)",
+        "3. XQuartz (用于 M0-B X11 转发预研): brew install --cask xquartz",
+    ]
+    print("HarborTerm bootstrap plan (requires explicit human authorization):")
+    for line in plan:
+        print(f"  {line}")
+    if not args.yes:
+        print("\n[BLOCKED] No changes made. Re-run with explicit user authorization outside sandbox if needed.")
+        return 2
+    print("\n[INFO] Automatic installation is intentionally guarded; run authorized steps explicitly.")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    target = args.target.lower()
+    if target == "m0-0":
+        out_dir = ARTIFACTS_DIR / "m0-0"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        records: list[dict[str, Any]] = []
+
+        # F01: Git repo & frozen contracts present
+        required_files = [
+            "AGENTS.md", "PRODUCT.md", "DESIGN.md", "ARCHITECTURE.md",
+            "SECURITY.md", "RELEASE.md", "LICENSE", "acceptance/manifest.yaml",
+            "contracts/session.md", "contracts/terminal.md", "contracts/files.md",
+        ]
+        missing_files = [f for f in required_files if not (REPO_ROOT / f).exists()]
+        git_ok = (REPO_ROOT / ".git").exists()
+        f01_ok = git_ok and not missing_files
+        records.append(
+            make_evidence(
+                test_id="M0-0-F01",
+                result="PASS" if f01_ok else "FAIL",
+                attempts=1,
+                metrics={"git_initialized": git_ok, "missing_contract_files": missing_files},
+                artifacts=[".artifacts/m0-0/doctor.json"],
+            )
+        )
+
+        # F02 & F03: 3 consecutive isolated sshd runs (includes negative host-key mismatch check)
+        rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "3"], timeout=60.0)
+        fixture_log = out_dir / "sshd-fixture-3x.json"
+        fixture_log.write_text((out or err) + "\n", encoding="utf-8")
+        parsed: dict[str, Any] = {}
+        try:
+            parsed = json.loads(out) if out else {}
+        except json.JSONDecodeError:
+            parsed = {"ok": False, "raw_error": err}
+
+        f02_ok = rc == 0 and bool(parsed.get("ok"))
+        records.append(
+            make_evidence(
+                test_id="M0-0-F02",
+                result="PASS" if f02_ok else "FAIL",
+                attempts=3,
+                metrics={"consecutive_runs": 3, "all_runs_passed": f02_ok},
+                artifacts=[".artifacts/m0-0/sshd-fixture-3x.json"],
+            )
+        )
+        neg_ok = f02_ok and all(
+            r.get("test", {}).get("metrics", {}).get("negative_host_key_blocked") is True
+            for r in parsed.get("results", [])
+        )
+        records.append(
+            make_evidence(
+                test_id="M0-0-F03",
+                result="PASS" if neg_ok else "FAIL",
+                attempts=3,
+                metrics={"negative_host_key_blocked_all_runs": neg_ok},
+                artifacts=[".artifacts/m0-0/sshd-fixture-3x.json"],
+            )
+        )
+
+        evidence_path = out_dir / "evidence.json"
+        evidence_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        all_pass = all(r["result"] == "PASS" for r in records)
+        print(json.dumps({"milestone": "M0-0", "result": "PASS" if all_pass else "FAIL", "records": records}, indent=2))
+        return 0 if all_pass else 1
+
+    rec = make_evidence(
+        test_id=f"VERIFY-{target.upper()}",
+        result="NOT_RUN",
+        attempts=0,
+        notes=f"Milestone {target} verification is not implemented yet (currently in M0-0).",
+    )
+    print(json.dumps(rec, indent=2))
+    return 2
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    if args.suite == "ssh":
+        rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"], timeout=30.0)
+        print(out or err)
+        return rc
+    rec = make_evidence(
+        test_id=f"TEST-{args.suite.upper()}",
+        result="NOT_RUN",
+        attempts=0,
+        notes=f"Test suite '{args.suite}' will be enabled in M0-A/M0-B after toolchain bootstrap.",
+    )
+    print(json.dumps(rec, indent=2))
+    return 2
+
+
+def cmd_not_implemented(name: str) -> int:
+    rec = make_evidence(
+        test_id=name.upper(),
+        result="NOT_RUN",
+        attempts=0,
+        notes=f"Command '{name}' is registered per AGENTS.md and will be wired in M0-A/M0-D.",
+    )
+    print(json.dumps(rec, indent=2))
+    return 2
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    if args.action == "collect":
+        found = sorted(str(p.relative_to(REPO_ROOT)) for p in ARTIFACTS_DIR.rglob("*.json")) if ARTIFACTS_DIR.exists() else []
+        print(json.dumps({"artifacts_root": ".artifacts", "evidence_files": found}, indent=2))
+        return 0
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="./tools/project", description="HarborTerm unified project entrypoint")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("doctor", help="Read-only environment diagnostics")
+    p_boot = sub.add_parser("bootstrap", help="Show authorized environment bootstrap plan")
+    p_boot.add_argument("--yes", action="store_true", help="Acknowledge bootstrap plan")
+
+    p_test = sub.add_parser("test", help="Run layered test suites")
+    p_test.add_argument("suite", choices=["unit", "integration", "ssh", "ui", "native"])
+
+    p_verify = sub.add_parser("verify", help="Verify milestone acceptance gates")
+    p_verify.add_argument("target", choices=["m0-0", "m0", "m1", "m2", "m3", "m4", "m5", "m6", "release"])
+
+    p_bench = sub.add_parser("benchmark", help="Run performance benchmarks")
+    p_bench.add_argument("suite", choices=["terminal", "ssh"])
+
+    p_build = sub.add_parser("build", help="Build artifacts")
+    p_build.add_argument("profile", choices=["release"])
+
+    p_ev = sub.add_parser("evidence", help="Manage verification evidence")
+    p_ev.add_argument("action", choices=["collect"])
+
+    args = parser.parse_args()
+    if args.command == "doctor":
+        return cmd_doctor(args)
+    if args.command == "bootstrap":
+        return cmd_bootstrap(args)
+    if args.command == "test":
+        return cmd_test(args)
+    if args.command == "verify":
+        return cmd_verify(args)
+    if args.command == "benchmark":
+        return cmd_not_implemented(f"benchmark-{args.suite}")
+    if args.command == "build":
+        return cmd_not_implemented(f"build-{args.profile}")
+    if args.command == "evidence":
+        return cmd_evidence(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HarborTerm Acceptance Evidence Record",
+  "type": "object",
+  "required": [
+    "test_id",
+    "contract_revision",
+    "source_commit",
+    "acceptance_revision",
+    "fixture_revision",
+    "environment",
+    "result",
+    "attempts",
+    "metrics",
+    "artifacts"
+  ],
+  "properties": {
+    "test_id": { "type": "string", "minLength": 1 },
+    "contract_revision": { "type": "string", "minLength": 1 },
+    "source_commit": { "type": "string", "minLength": 1 },
+    "acceptance_revision": { "type": "string", "minLength": 1 },
+    "fixture_revision": { "type": "string", "minLength": 1 },
+    "timestamp_utc": { "type": "string" },
+    "environment": {
+      "type": "object",
+      "required": ["os", "arch", "ssh_version", "build_profile"],
+      "properties": {
+        "os": { "type": "string" },
+        "arch": { "type": "string" },
+        "ssh_version": { "type": "string" },
+        "build_profile": { "type": "string" }
+      }
+    },
+    "result": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "NOT_RUN", "BLOCKED", "UNSUPPORTED", "INCONCLUSIVE"]
+    },
+    "attempts": { "type": "integer", "minimum": 0 },
+    "metrics": { "type": "object" },
+    "artifacts": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "notes": { "type": "string" }
+  },
+  "additionalProperties": false
+}

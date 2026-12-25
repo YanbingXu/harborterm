@@ -1,0 +1,21 @@
+{
+  "contract_revision": "v3.0",
+  "platform": {
+    "os": "macOS",
+    "os_min_major": 15,
+    "arch": "arm64"
+  },
+  "required_tools": {
+    "git": { "min_version": "2.39.0", "required_for": ["M0-0"] },
+    "python3": { "min_version": "3.11.0", "required_for": ["M0-0"] },
+    "ssh": { "min_version": "9.0", "required_for": ["M0-0", "M0-B"] },
+    "sshd": { "path": "/usr/sbin/sshd", "required_for": ["M0-0", "M0-B"] },
+    "sftp_server": { "path": "/usr/libexec/sftp-server", "required_for": ["M0-0", "M0-B"] },
+    "node": { "min_version": "20.0.0", "required_for": ["M0-A"] },
+    "pnpm": { "min_version": "9.0.0", "required_for": ["M0-A"] },
+    "rustc": { "min_version": "1.85.0", "required_for": ["M0-A", "M0-B"] },
+    "cargo": { "min_version": "1.85.0", "required_for": ["M0-A", "M0-B"] },
+    "xcodebuild": { "min_version": "16.0", "required_for": ["M0-C", "M0-D"] },
+    "xquartz": { "paths": ["/Applications/Utilities/XQuartz.app", "/opt/X11/bin/Xquartz"], "required_for": ["M0-B-X11"] }
+  }
+}

@@ -1,0 +1,22 @@
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Build & Dependencies
+target/
+node_modules/
+dist/
+build/
+*.app/
+*.dmg
+
+# Local runtime & ephemeral test artifacts
+.artifacts/
+.tmp/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
