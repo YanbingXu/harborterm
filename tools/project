@@ -240,16 +240,47 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 2
 
 
+def cargo_bin() -> str:
+    found = shutil.which("cargo")
+    if found:
+        return found
+    candidate = Path.home() / ".cargo" / "bin" / "cargo"
+    return str(candidate) if candidate.exists() else "cargo"
+
+
 def cmd_test(args: argparse.Namespace) -> int:
     if args.suite == "ssh":
         rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"], timeout=30.0)
         print(out or err)
         return rc
+    if args.suite == "unit":
+        m0a_dir = REPO_ROOT / "spikes" / "m0" / "ui-tauri"
+        manifest = m0a_dir / "src-tauri" / "Cargo.toml"
+        rc_rust, out_rust, err_rust = run_cmd(
+            [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(manifest), "--", "--nocapture"],
+            timeout=120.0,
+        )
+        rc_ts, out_ts, err_ts = run_cmd(["pnpm", "--dir", str(m0a_dir), "typecheck"], timeout=60.0)
+        ok = rc_rust == 0 and rc_ts == 0
+        out_dir = ARTIFACTS_DIR / "m0-a"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log_path = out_dir / "unit-test.log"
+        log_path.write_text(f"=== RUST ===\n{out_rust}\n{err_rust}\n=== TS ===\n{out_ts}\n{err_ts}\n", encoding="utf-8")
+        rec = make_evidence(
+            test_id="M0-A-UNIT",
+            result="PASS" if ok else "FAIL",
+            attempts=1,
+            metrics={"rust_exit_code": rc_rust, "ts_typecheck_exit_code": rc_ts},
+            artifacts=[".artifacts/m0-a/unit-test.log"],
+        )
+        (out_dir / "unit-evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rec, indent=2))
+        return 0 if ok else 1
     rec = make_evidence(
         test_id=f"TEST-{args.suite.upper()}",
         result="NOT_RUN",
         attempts=0,
-        notes=f"Test suite '{args.suite}' will be enabled in M0-A/M0-B after toolchain bootstrap.",
+        notes=f"Test suite '{args.suite}' will be enabled in M0-B/M0-C.",
     )
     print(json.dumps(rec, indent=2))
     return 2
