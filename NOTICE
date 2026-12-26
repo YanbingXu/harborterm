@@ -4,3 +4,12 @@ Copyright 2026 HarborTerm Contributors
 This product is licensed under the Apache License, Version 2.0.
 HarborTerm is an independent open-source project and is not affiliated with
 or endorsed by Mobatek or MobaXterm.
+
+------------------------------------------------------------------------
+Third-Party Notice (M0-B Selective Reuse)
+
+spikes/m0/ssh-russh/protocol-ssh and spikes/m0/ssh-russh/test-sshd include
+code derived from Termalith (https://github.com/mehaskari/Termalith) at
+pinned commit 43c629a726df285d16d00226d673436e685a76f5, licensed under
+the MIT License. See spikes/m0/ssh-russh/protocol-ssh/LICENSE-TERMALITH
+for the full upstream license text.
