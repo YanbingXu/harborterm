@@ -6,64 +6,106 @@ use pty_manager::{CreatedPane, FrameSink, PtyManager};
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent, State, WebviewWindow};
+
+fn verify_main_window(window: &WebviewWindow) -> Result<&str, String> {
+    let label = window.label();
+    if label != "main" {
+        return Err(format!("unauthorized window label: {label}"));
+    }
+    Ok(label)
+}
 
 #[tauri::command]
 fn create_pane(
+    window: WebviewWindow,
     rows: u16,
     cols: u16,
-    on_frame: Channel<InvokeResponseBody>,
     manager: State<'_, Arc<PtyManager>>,
 ) -> Result<CreatedPane, String> {
+    let label = verify_main_window(&window)?;
+    manager.create_pane(label, rows, cols, None, &[])
+}
+
+#[tauri::command]
+fn start_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    on_frame: Channel<InvokeResponseBody>,
+    manager: State<'_, Arc<PtyManager>>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
     let sink: FrameSink = Arc::new(move |frame: Vec<u8>| {
         on_frame
             .send(InvokeResponseBody::Raw(frame))
             .map_err(|e| format!("channel send failed: {e}"))
     });
-    manager.create_pane(rows, cols, None, &[], sink)
+    manager.start_pane(label, pane_id, epoch, stream_generation, sink)
 }
 
 #[tauri::command]
 fn write_pane_input(
+    window: WebviewWindow,
     pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
     data: Vec<u8>,
     manager: State<'_, Arc<PtyManager>>,
 ) -> Result<(), String> {
-    manager.write_input(pane_id, &data)
+    let label = verify_main_window(&window)?;
+    manager.write_input(label, pane_id, epoch, stream_generation, &data)
 }
 
 #[tauri::command]
 fn resize_pane(
+    window: WebviewWindow,
     pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
     rows: u16,
     cols: u16,
     manager: State<'_, Arc<PtyManager>>,
 ) -> Result<(), String> {
-    manager.resize(pane_id, rows, cols)
+    let label = verify_main_window(&window)?;
+    manager.resize(label, pane_id, epoch, stream_generation, rows, cols)
 }
 
 #[tauri::command]
 fn ack_pane_bytes(
+    window: WebviewWindow,
     pane_id: u32,
     epoch: u64,
     stream_generation: u64,
     consumed_offset: u64,
     manager: State<'_, Arc<PtyManager>>,
-) -> Result<(), String> {
-    manager.ack_bytes(pane_id, epoch, stream_generation, consumed_offset)
+) -> Result<FlowMetrics, String> {
+    let label = verify_main_window(&window)?;
+    manager.ack_bytes(label, pane_id, epoch, stream_generation, consumed_offset)
 }
 
 #[tauri::command]
-fn close_pane(pane_id: u32, manager: State<'_, Arc<PtyManager>>) {
-    manager.close_pane(pane_id);
+fn close_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    manager: State<'_, Arc<PtyManager>>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    manager.close_pane(Some(label), pane_id);
+    Ok(())
 }
 
 #[tauri::command]
 fn get_pane_metrics(
+    window: WebviewWindow,
     pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
     manager: State<'_, Arc<PtyManager>>,
 ) -> Result<FlowMetrics, String> {
-    manager.metrics(pane_id)
+    let label = verify_main_window(&window)?;
+    manager.metrics(label, pane_id, epoch, stream_generation)
 }
 
 fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -147,6 +189,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             create_pane,
+            start_pane,
             write_pane_input,
             resize_pane,
             ack_pane_bytes,

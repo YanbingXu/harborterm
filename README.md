@@ -4,13 +4,19 @@
 
 ## 当前阶段
 
-**M0-0（环境与验证基础）** — 已冻结 Master Plan v3.0 契约、安全模型与验收基线，正在搭建统一命令入口与隔离 OpenSSH 测试夹具。
+**M0 预研收口中（M0-0 证据链加固 + M0-A 原型已可真机运行）**
+- 冻结文档与契约：Master Plan v3.0 已落盘。
+- M0-A 原型（`spikes/m0/ui-tauri`）：Tauri v2 + `xterm.js` + `portable-pty`、36B Raw Binary 帧与原子背压流控，已打包 10 MiB macOS 15+ `.app`。
+- 下一步：接入 M0-C（WDIO Embedded + XCUIAutomation）完成真机 GUI/IME 闭环，以及 M0-B（`russh` vs `OpenSSH` + X11 专项对照）。
 
 ## 统一入口
 
 ```bash
-./tools/project doctor         # 只读环境检查，产出机器可读诊断
-./tools/project verify m0-0    # 验证 M0-0 门禁（隔离 sshd 夹具与证据生成）
+./tools/project doctor         # 严格只读环境检查（不写文件、不装依赖）
+./tools/project test unit      # M0-A 前端构建 + Rust 单测 + TS 类型检查
+./tools/project test ssh       # 隔离 OpenSSH 本地冒烟夹具
+./tools/project build release  # D1 工程打包（macOS 15+ .app + 零测试桥校验）
+./tools/project verify m0-0    # M0-0 门禁校验（如实输出 PASS/FAIL/INCONCLUSIVE）
 ```
 
 ## 核心契约索引

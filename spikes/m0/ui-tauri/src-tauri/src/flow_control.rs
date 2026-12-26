@@ -1,30 +1,37 @@
-//! Terminal binary framing and cumulative byte-offset ACK backpressure.
+//! Terminal binary framing and strict atomic cumulative byte-offset ACK backpressure.
 //! Strictly decoupled from Tauri / GUI types per ARCHITECTURE.md & contracts/terminal.md.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub const CHUNK_SIZE: usize = 32 * 1024; // 32 KiB (within 16-64 KiB contract)
-pub const MAX_UNACKED_BYTES: usize = 1024 * 1024; // 1 MiB per pane
+pub const MAX_UNACKED_BYTES: usize = 1024 * 1024; // 1 MiB per pane hard cap
 pub const RESUME_LOW_WATER: usize = 256 * 1024; // 256 KiB resume threshold
-pub const GLOBAL_BUDGET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB total in-flight
-pub const FRAME_HEADER_LEN: usize = 28;
+pub const GLOBAL_BUDGET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB global hard cap
+pub const FRAME_HEADER_LEN: usize = 36;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalFrameHeader {
     pub pane_id: u32,
     pub epoch: u64,
     pub stream_generation: u64,
+    pub sequence: u64,
     pub byte_offset_end: u64,
 }
 
-/// Encode a raw binary terminal frame (28-byte little-endian header + raw bytes).
-/// Zero JSON serialization, zero Base64 overhead.
+/// Encode a raw binary terminal frame (36-byte little-endian header + raw bytes).
+/// Header layout:
+///   [0..4]   pane_id: u32
+///   [4..12]  epoch: u64
+///   [12..20] stream_generation: u64
+///   [20..28] sequence: u64 (strictly monotonic per stream_generation, starting at 1)
+///   [28..36] byte_offset_end: u64 (cumulative sent bytes)
 pub fn encode_binary_frame(header: &TerminalFrameHeader, payload: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     buf.extend_from_slice(&header.pane_id.to_le_bytes());
     buf.extend_from_slice(&header.epoch.to_le_bytes());
     buf.extend_from_slice(&header.stream_generation.to_le_bytes());
+    buf.extend_from_slice(&header.sequence.to_le_bytes());
     buf.extend_from_slice(&header.byte_offset_end.to_le_bytes());
     buf.extend_from_slice(payload);
     buf
@@ -38,12 +45,14 @@ pub fn decode_binary_frame(frame: &[u8]) -> Option<(TerminalFrameHeader, &[u8])>
     let pane_id = u32::from_le_bytes(frame[0..4].try_into().ok()?);
     let epoch = u64::from_le_bytes(frame[4..12].try_into().ok()?);
     let stream_generation = u64::from_le_bytes(frame[12..20].try_into().ok()?);
-    let byte_offset_end = u64::from_le_bytes(frame[20..28].try_into().ok()?);
+    let sequence = u64::from_le_bytes(frame[20..28].try_into().ok()?);
+    let byte_offset_end = u64::from_le_bytes(frame[28..36].try_into().ok()?);
     Some((
         TerminalFrameHeader {
             pane_id,
             epoch,
             stream_generation,
+            sequence,
             byte_offset_end,
         },
         &frame[FRAME_HEADER_LEN..],
@@ -53,21 +62,28 @@ pub fn decode_binary_frame(frame: &[u8]) -> Option<(TerminalFrameHeader, &[u8])>
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FlowMetrics {
     pub sent_bytes: u64,
-    pub acked_bytes: u64,
+    pub ack_committed_bytes: u64,
     pub unacked_bytes: u64,
+    pub discarded_bytes: u64,
+    pub reserved_bytes: usize,
     pub paused: bool,
     pub backpressure_pauses: u64,
     pub stale_acks_ignored: u64,
+    pub invalid_acks_rejected: u64,
 }
 
 pub struct FlowControlState {
     pub epoch: u64,
     pub stream_generation: u64,
+    pub next_sequence: u64,
     pub sent_offset: u64,
-    pub acked_offset: u64,
+    pub ack_committed_offset: u64,
+    pub discarded_bytes: u64,
+    pub reserved_bytes: usize,
     pub paused: bool,
     pub backpressure_pauses: u64,
     pub stale_acks_ignored: u64,
+    pub invalid_acks_rejected: u64,
     pub closed: bool,
     global_in_flight: Arc<AtomicUsize>,
 }
@@ -77,55 +93,113 @@ impl FlowControlState {
         Self {
             epoch,
             stream_generation,
+            next_sequence: 1,
             sent_offset: 0,
-            acked_offset: 0,
+            ack_committed_offset: 0,
+            discarded_bytes: 0,
+            reserved_bytes: 0,
             paused: false,
             backpressure_pauses: 0,
             stale_acks_ignored: 0,
+            invalid_acks_rejected: 0,
             closed: false,
             global_in_flight,
         }
     }
 
     pub fn unacked_bytes(&self) -> u64 {
-        self.sent_offset.saturating_sub(self.acked_offset)
+        self.sent_offset
+            .saturating_sub(self.ack_committed_offset)
+            .saturating_sub(self.discarded_bytes)
     }
 
-    pub fn can_send(&self) -> bool {
-        if self.closed {
-            return false;
+    /// Atomically reserve up to `requested` bytes before blocking on PTY read.
+    /// Guarantees neither per-pane MAX_UNACKED_BYTES nor GLOBAL_BUDGET_BYTES can ever be exceeded.
+    pub fn try_reserve_budget(&mut self, requested: usize) -> usize {
+        if self.closed || self.paused || requested == 0 {
+            return 0;
         }
-        if self.paused {
-            return false;
+        let pane_used = (self.unacked_bytes() as usize).saturating_add(self.reserved_bytes);
+        let pane_avail = MAX_UNACKED_BYTES.saturating_sub(pane_used);
+        if pane_avail == 0 {
+            if !self.paused {
+                self.paused = true;
+                self.backpressure_pauses += 1;
+            }
+            return 0;
         }
-        let global = self.global_in_flight.load(Ordering::Acquire);
-        (self.unacked_bytes() as usize) < MAX_UNACKED_BYTES && global < GLOBAL_BUDGET_BYTES
+        let want = requested.min(pane_avail);
+        let mut granted = 0usize;
+        let _ = self
+            .global_in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
+                let global_avail = GLOBAL_BUDGET_BYTES.saturating_sub(curr);
+                if global_avail == 0 {
+                    granted = 0;
+                    return None;
+                }
+                granted = want.min(global_avail);
+                Some(curr + granted)
+            });
+        self.reserved_bytes = self.reserved_bytes.saturating_add(granted);
+        granted
     }
 
-    pub fn on_send(&mut self, payload_len: usize) -> u64 {
-        self.sent_offset = self.sent_offset.saturating_add(payload_len as u64);
-        self.global_in_flight.fetch_add(payload_len, Ordering::AcqRel);
+    /// Commit `actual_len` bytes out of a prior `reserved` allocation, returning unused bytes.
+    /// Returns `(sequence, byte_offset_end)`.
+    pub fn commit_reserved(&mut self, reserved: usize, actual_len: usize) -> (u64, u64) {
+        debug_assert!(actual_len <= reserved);
+        let unused = reserved.saturating_sub(actual_len);
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(reserved);
+        if unused > 0 {
+            let _ = self
+                .global_in_flight
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
+                    Some(curr.saturating_sub(unused))
+                });
+        }
+        let seq = self.next_sequence;
+        if actual_len > 0 {
+            self.next_sequence = self.next_sequence.saturating_add(1);
+            self.sent_offset = self.sent_offset.saturating_add(actual_len as u64);
+        }
         if (self.unacked_bytes() as usize) >= MAX_UNACKED_BYTES && !self.paused {
             self.paused = true;
             self.backpressure_pauses += 1;
         }
-        self.sent_offset
+        (seq, self.sent_offset)
     }
 
-    /// Apply cumulative byte-offset ACK. Ignores stale epoch/generation and out-of-order/duplicate ACKs.
-    /// Returns true if state changed in a way that may unblock the sender.
+    /// Release an entire reservation on read error / EOF / close.
+    pub fn release_reserved(&mut self, reserved: usize) {
+        if reserved == 0 {
+            return;
+        }
+        self.reserved_bytes = self.reserved_bytes.saturating_sub(reserved);
+        let _ = self
+            .global_in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
+                Some(curr.saturating_sub(reserved))
+            });
+    }
+
+    /// Apply cumulative byte-offset ACK.
+    /// Rejects stale epoch/generation, out-of-order/duplicate ACKs, AND ACKs exceeding sent_offset.
     pub fn on_ack(&mut self, epoch: u64, stream_generation: u64, consumed_offset: u64) -> bool {
         if epoch != self.epoch || stream_generation != self.stream_generation {
             self.stale_acks_ignored += 1;
             return false;
         }
-        let clamped = consumed_offset.min(self.sent_offset);
-        if clamped <= self.acked_offset {
+        if consumed_offset > self.sent_offset {
+            self.invalid_acks_rejected += 1;
+            return false;
+        }
+        if consumed_offset <= self.ack_committed_offset {
             self.stale_acks_ignored += 1;
             return false;
         }
-        let delta = (clamped - self.acked_offset) as usize;
-        self.acked_offset = clamped;
+        let delta = (consumed_offset - self.ack_committed_offset) as usize;
+        self.ack_committed_offset = consumed_offset;
         let _ = self
             .global_in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
@@ -139,29 +213,35 @@ impl FlowControlState {
         true
     }
 
+    /// Close stream and release global budget WITHOUT falsely inflating ack_committed_offset.
     pub fn on_close(&mut self) {
         if !self.closed {
             self.closed = true;
             let remaining = self.unacked_bytes() as usize;
-            if remaining > 0 {
+            let total_release = remaining.saturating_add(self.reserved_bytes);
+            if total_release > 0 {
                 let _ = self
                     .global_in_flight
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
-                        Some(curr.saturating_sub(remaining))
+                        Some(curr.saturating_sub(total_release))
                     });
-                self.acked_offset = self.sent_offset;
             }
+            self.reserved_bytes = 0;
+            self.discarded_bytes = self.discarded_bytes.saturating_add(remaining as u64);
         }
     }
 
     pub fn metrics(&self) -> FlowMetrics {
         FlowMetrics {
             sent_bytes: self.sent_offset,
-            acked_bytes: self.acked_offset,
+            ack_committed_bytes: self.ack_committed_offset,
             unacked_bytes: self.unacked_bytes(),
+            discarded_bytes: self.discarded_bytes,
+            reserved_bytes: self.reserved_bytes,
             paused: self.paused,
             backpressure_pauses: self.backpressure_pauses,
             stale_acks_ignored: self.stale_acks_ignored,
+            invalid_acks_rejected: self.invalid_acks_rejected,
         }
     }
 }
@@ -171,14 +251,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_frame_roundtrip_preserves_split_utf8_and_ansi() {
+    fn binary_frame_roundtrip_preserves_sequence_utf8_and_ansi() {
         let header = TerminalFrameHeader {
             pane_id: 7,
             epoch: 3,
             stream_generation: 2,
+            sequence: 42,
             byte_offset_end: 4096,
         };
-        // Intentionally split a 3-byte Chinese UTF-8 char ("中" = E4 B8 AD) and ANSI escape
         let payload = b"\x1b[32mhello \xe4\xb8";
         let encoded = encode_binary_frame(&header, payload);
         assert_eq!(encoded.len(), FRAME_HEADER_LEN + payload.len());
@@ -189,40 +269,46 @@ mod tests {
     }
 
     #[test]
-    fn high_water_pause_and_low_water_resume() {
+    fn strict_atomic_budget_never_exceeds_cap_and_close_does_not_fake_ack() {
         let global = Arc::new(AtomicUsize::new(0));
         let mut fc = FlowControlState::new(1, 1, global.clone());
-        assert!(fc.can_send());
 
-        // Push up to 1 MiB in 32 KiB chunks -> should pause at 1 MiB
-        for _ in 0..32 {
-            assert!(fc.can_send());
-            fc.on_send(CHUNK_SIZE);
+        // Fill up to MAX_UNACKED_BYTES - 10 bytes
+        let mut sent = 0usize;
+        while sent + CHUNK_SIZE <= MAX_UNACKED_BYTES - 10 {
+            let r = fc.try_reserve_budget(CHUNK_SIZE);
+            assert_eq!(r, CHUNK_SIZE);
+            fc.commit_reserved(r, r);
+            sent += r;
         }
+        // Remaining space is 32758 bytes (< 32768), next reservation must clamp strictly!
+        let remaining_to_cap = MAX_UNACKED_BYTES - sent;
+        let r_last = fc.try_reserve_budget(CHUNK_SIZE);
+        assert_eq!(r_last, remaining_to_cap);
+        fc.commit_reserved(r_last, r_last);
+        assert_eq!(fc.unacked_bytes() as usize, MAX_UNACKED_BYTES);
         assert!(fc.paused);
-        assert!(!fc.can_send());
-        assert_eq!(fc.backpressure_pauses, 1);
-        assert_eq!(global.load(Ordering::Acquire), MAX_UNACKED_BYTES);
+        assert_eq!(fc.try_reserve_budget(CHUNK_SIZE), 0);
 
-        // Stale epoch/generation/duplicate ACKs must be ignored
+        // ACK exceeding sent_offset MUST be rejected, not clamped
+        assert!(!fc.on_ack(1, 1, (MAX_UNACKED_BYTES + 1) as u64));
+        assert_eq!(fc.invalid_acks_rejected, 1);
+        assert_eq!(fc.ack_committed_offset, 0);
+
+        // Stale epoch/generation rejected
         assert!(!fc.on_ack(999, 1, 512 * 1024));
         assert!(!fc.on_ack(1, 999, 512 * 1024));
-        assert!(!fc.on_ack(1, 1, 0));
-        assert!(fc.paused);
-        assert_eq!(fc.stale_acks_ignored, 3);
+        assert_eq!(fc.stale_acks_ignored, 2);
 
-        // Partial ACK leaving 512 KiB unacked (> 256 KiB low water) stays paused
-        assert!(fc.on_ack(1, 1, 512 * 1024));
-        assert!(fc.paused);
-
-        // ACK up to 768 KiB leaving 256 KiB unacked (<= 256 KiB low water) resumes
+        // Valid ACK to 768 KiB leaves 256 KiB -> resumes
         assert!(fc.on_ack(1, 1, 768 * 1024));
         assert!(!fc.paused);
-        assert!(fc.can_send());
         assert_eq!(global.load(Ordering::Acquire), 256 * 1024);
 
-        // Close releases remaining global budget cleanly
+        // Close moves remaining 256 KiB to discarded_bytes, NOT ack_committed_offset!
         fc.on_close();
+        assert_eq!(fc.ack_committed_offset, 768 * 1024);
+        assert_eq!(fc.discarded_bytes, 256 * 1024);
         assert_eq!(global.load(Ordering::Acquire), 0);
     }
 }

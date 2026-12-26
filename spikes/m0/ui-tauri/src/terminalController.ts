@@ -3,7 +3,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 
-const FRAME_HEADER_LEN = 28;
+const FRAME_HEADER_LEN = 36;
+const STATS_THROTTLE_MS = 100;
 
 export type RendererMode = "default" | "webgl" | "fallback-default";
 
@@ -13,11 +14,21 @@ interface CreatedPane {
   stream_generation: number;
 }
 
+interface BackendFlowMetrics {
+  sent_bytes: number;
+  ack_committed_bytes: number;
+  unacked_bytes: number;
+  discarded_bytes: number;
+  paused: boolean;
+}
+
 export interface PaneStats {
   backendPaneId: number;
   rendererMode: RendererMode;
   receivedBytes: number;
-  ackedBytes: number;
+  parsedBytes: number;
+  ackCommittedBytes: number;
+  sequenceGaps: number;
 }
 
 interface ManagedPane {
@@ -30,10 +41,14 @@ interface ManagedPane {
   webglAddon: WebglAddon | null;
   rendererMode: RendererMode;
   resizeObserver: ResizeObserver | null;
+  lastSequence: number;
   receivedBytes: number;
-  ackedBytes: number;
+  parsedBytes: number;
+  ackCommittedBytes: number;
+  sequenceGaps: number;
   pendingAckOffset: number;
-  ackScheduled: boolean;
+  ackInFlight: boolean;
+  statsTimer: number | null;
   disposed: boolean;
 }
 
@@ -41,9 +56,10 @@ const textEncoder = new TextEncoder();
 
 /**
  * Non-reactive TerminalController:
- * - Owns all xterm.js instances outside React state.
- * - Consumes Raw Binary Channel frames (ArrayBuffer) with zero JSON/Base64 overhead.
- * - Sends cumulative byte-offset ACKs from xterm.write parser callback.
+ * - Owns xterm.js instances outside React state.
+ * - Uses two-phase create_pane -> start_pane so no frame can arrive before identity binding.
+ * - Validates pane_id, epoch, stream_generation, sequence continuity, and payload offset.
+ * - Separates receivedBytes / parsedBytes / ackCommittedBytes (updated only after Rust confirms ACK).
  */
 export class TerminalController {
   private panes = new Map<string, ManagedPane>();
@@ -61,12 +77,24 @@ export class TerminalController {
     }
   }
 
+  getRendererMode(uiPaneId: string): RendererMode {
+    return this.panes.get(uiPaneId)?.rendererMode ?? "default";
+  }
+
   async attachPane(uiPaneId: string, container: HTMLElement): Promise<void> {
     const existing = this.panes.get(uiPaneId);
     if (existing) {
       if (existing.term.element && existing.term.element.parentElement !== container) {
         container.innerHTML = "";
         container.appendChild(existing.term.element);
+        existing.resizeObserver?.disconnect();
+        const ro = new ResizeObserver(() => {
+          if (!existing.disposed && container.clientWidth > 0 && container.clientHeight > 0) {
+            this.fitAndSync(existing);
+          }
+        });
+        ro.observe(container);
+        existing.resizeObserver = ro;
       }
       this.fitAndSync(existing);
       return;
@@ -94,10 +122,8 @@ export class TerminalController {
     term.open(container);
     fitAddon.fit();
 
-    // Ensure Cmd+C/V/T/D/W are handled by macOS/app, while Ctrl+C goes straight to PTY
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) {
-        // Never intercept active IME composition events (UI02)
         return true;
       }
       if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
@@ -107,10 +133,10 @@ export class TerminalController {
           return false;
         }
         if (lower === "v") {
-          return false; // Let native paste / browser paste event feed xterm
+          return false;
         }
-        if (["t", "d", "w", "k", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(lower)) {
-          return false; // Let app/native menu handle window & tab shortcuts
+        if (["t", "d", "w", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(lower)) {
+          return false;
         }
       }
       return true;
@@ -119,20 +145,60 @@ export class TerminalController {
     const managed: ManagedPane = {
       uiPaneId,
       backendPaneId: 0,
-      epoch: 1,
-      streamGeneration: 1,
+      epoch: 0,
+      streamGeneration: 0,
       term,
       fitAddon,
       webglAddon: null,
       rendererMode: "default",
       resizeObserver: null,
+      lastSequence: 0,
       receivedBytes: 0,
-      ackedBytes: 0,
+      parsedBytes: 0,
+      ackCommittedBytes: 0,
+      sequenceGaps: 0,
       pendingAckOffset: 0,
-      ackScheduled: false,
+      ackInFlight: false,
+      statsTimer: null,
       disposed: false,
     };
     this.panes.set(uiPaneId, managed);
+
+    // Phase 1: create pane and bind identity BEFORE streaming starts
+    let created: CreatedPane;
+    try {
+      created = await invoke<CreatedPane>("create_pane", {
+        rows: term.rows || 24,
+        cols: term.cols || 80,
+      });
+    } catch (err) {
+      this.panes.delete(uiPaneId);
+      term.dispose();
+      throw err;
+    }
+
+    if (managed.disposed) {
+      void invoke("close_pane", { paneId: created.pane_id });
+      return;
+    }
+
+    managed.backendPaneId = created.pane_id;
+    managed.epoch = created.epoch;
+    managed.streamGeneration = created.stream_generation;
+    this.scheduleStatsEmit(managed, true);
+
+    term.onData((data: string) => {
+      if (managed.disposed || managed.backendPaneId === 0) {
+        return;
+      }
+      const bytes = Array.from(textEncoder.encode(data));
+      void invoke("write_pane_input", {
+        paneId: managed.backendPaneId,
+        epoch: managed.epoch,
+        streamGeneration: managed.streamGeneration,
+        data: bytes,
+      });
+    });
 
     const onFrame = new Channel<ArrayBuffer>();
     onFrame.onmessage = (rawBuffer: ArrayBuffer) => {
@@ -143,71 +209,39 @@ export class TerminalController {
         return;
       }
       const view = new DataView(rawBuffer);
+      const paneId = view.getUint32(0, true);
       const epoch = Number(view.getBigUint64(4, true));
       const streamGen = Number(view.getBigUint64(12, true));
-      const byteOffsetEnd = Number(view.getBigUint64(20, true));
+      const sequence = Number(view.getBigUint64(20, true));
+      const byteOffsetEnd = Number(view.getBigUint64(28, true));
 
-      if (epoch !== managed.epoch || streamGen !== managed.streamGeneration) {
+      if (
+        paneId !== managed.backendPaneId ||
+        epoch !== managed.epoch ||
+        streamGen !== managed.streamGeneration
+      ) {
         return;
       }
 
       const payload = new Uint8Array(rawBuffer, FRAME_HEADER_LEN);
-      managed.receivedBytes = byteOffsetEnd;
+      if (sequence !== managed.lastSequence + 1) {
+        managed.sequenceGaps += 1;
+      }
+      managed.lastSequence = sequence;
+      managed.receivedBytes += payload.byteLength;
 
       managed.term.write(payload, () => {
         if (managed.disposed) {
           return;
         }
+        managed.parsedBytes += payload.byteLength;
         if (byteOffsetEnd > managed.pendingAckOffset) {
           managed.pendingAckOffset = byteOffsetEnd;
         }
-        if (!managed.ackScheduled) {
-          managed.ackScheduled = true;
-          queueMicrotask(() => {
-            managed.ackScheduled = false;
-            if (managed.disposed || managed.pendingAckOffset <= managed.ackedBytes) {
-              return;
-            }
-            const ackOffset = managed.pendingAckOffset;
-            managed.ackedBytes = ackOffset;
-            void invoke("ack_pane_bytes", {
-              paneId: managed.backendPaneId,
-              epoch: managed.epoch,
-              streamGeneration: managed.streamGeneration,
-              consumedOffset: ackOffset,
-            });
-            this.emitStats(managed);
-          });
-        }
+        this.flushAck(managed);
+        this.scheduleStatsEmit(managed, false);
       });
     };
-
-    const created = await invoke<CreatedPane>("create_pane", {
-      rows: term.rows || 24,
-      cols: term.cols || 80,
-      onFrame,
-    });
-
-    if (managed.disposed) {
-      void invoke("close_pane", { paneId: created.pane_id });
-      return;
-    }
-
-    managed.backendPaneId = created.pane_id;
-    managed.epoch = created.epoch;
-    managed.streamGeneration = created.stream_generation;
-    this.emitStats(managed);
-
-    term.onData((data: string) => {
-      if (managed.disposed || managed.backendPaneId === 0) {
-        return;
-      }
-      const bytes = Array.from(textEncoder.encode(data));
-      void invoke("write_pane_input", {
-        paneId: managed.backendPaneId,
-        data: bytes,
-      });
-    });
 
     const ro = new ResizeObserver(() => {
       if (!managed.disposed && container.clientWidth > 0 && container.clientHeight > 0) {
@@ -216,6 +250,46 @@ export class TerminalController {
     });
     ro.observe(container);
     managed.resizeObserver = ro;
+
+    // Phase 2: start streaming now that identity + handler + resize observer are ready
+    await invoke("start_pane", {
+      paneId: managed.backendPaneId,
+      epoch: managed.epoch,
+      streamGeneration: managed.streamGeneration,
+      onFrame,
+    });
+  }
+
+  private flushAck(managed: ManagedPane): void {
+    if (
+      managed.disposed ||
+      managed.ackInFlight ||
+      managed.pendingAckOffset <= managed.ackCommittedBytes
+    ) {
+      return;
+    }
+    const targetOffset = managed.pendingAckOffset;
+    managed.ackInFlight = true;
+    void invoke<BackendFlowMetrics>("ack_pane_bytes", {
+      paneId: managed.backendPaneId,
+      epoch: managed.epoch,
+      streamGeneration: managed.streamGeneration,
+      consumedOffset: targetOffset,
+    })
+      .then((metrics) => {
+        if (managed.disposed) return;
+        managed.ackCommittedBytes = metrics.ack_committed_bytes;
+        this.scheduleStatsEmit(managed, false);
+      })
+      .catch(() => {
+        // Leave ackCommittedBytes unchanged on failure so UI never fakes ACK
+      })
+      .finally(() => {
+        managed.ackInFlight = false;
+        if (!managed.disposed && managed.pendingAckOffset > managed.ackCommittedBytes) {
+          this.flushAck(managed);
+        }
+      });
   }
 
   fitPane(uiPaneId: string): void {
@@ -243,7 +317,7 @@ export class TerminalController {
         pane.webglAddon = null;
       }
       pane.rendererMode = "default";
-      this.emitStats(pane);
+      this.scheduleStatsEmit(pane, true);
       return pane.rendererMode;
     }
 
@@ -257,7 +331,7 @@ export class TerminalController {
         addon.dispose();
         pane.webglAddon = null;
         pane.rendererMode = "fallback-default";
-        this.emitStats(pane);
+        this.scheduleStatsEmit(pane, true);
       });
       pane.term.loadAddon(addon);
       pane.webglAddon = addon;
@@ -266,7 +340,7 @@ export class TerminalController {
       pane.webglAddon = null;
       pane.rendererMode = "fallback-default";
     }
-    this.emitStats(pane);
+    this.scheduleStatsEmit(pane, true);
     return pane.rendererMode;
   }
 
@@ -277,6 +351,10 @@ export class TerminalController {
     }
     pane.disposed = true;
     this.panes.delete(uiPaneId);
+    if (pane.statsTimer !== null) {
+      window.clearTimeout(pane.statsTimer);
+      pane.statsTimer = null;
+    }
     pane.resizeObserver?.disconnect();
     pane.webglAddon?.dispose();
     pane.term.dispose();
@@ -297,6 +375,8 @@ export class TerminalController {
       if (pane.backendPaneId > 0 && pane.term.rows > 0 && pane.term.cols > 0) {
         void invoke("resize_pane", {
           paneId: pane.backendPaneId,
+          epoch: pane.epoch,
+          streamGeneration: pane.streamGeneration,
           rows: pane.term.rows,
           cols: pane.term.cols,
         });
@@ -306,12 +386,34 @@ export class TerminalController {
     }
   }
 
-  private emitStats(pane: ManagedPane): void {
+  private scheduleStatsEmit(pane: ManagedPane, immediate: boolean): void {
+    if (!this.onStatsChange || pane.disposed) return;
+    if (immediate) {
+      if (pane.statsTimer !== null) {
+        window.clearTimeout(pane.statsTimer);
+        pane.statsTimer = null;
+      }
+      this.emitStatsNow(pane);
+      return;
+    }
+    if (pane.statsTimer === null) {
+      pane.statsTimer = window.setTimeout(() => {
+        pane.statsTimer = null;
+        if (!pane.disposed) {
+          this.emitStatsNow(pane);
+        }
+      }, STATS_THROTTLE_MS);
+    }
+  }
+
+  private emitStatsNow(pane: ManagedPane): void {
     this.onStatsChange?.(pane.uiPaneId, {
       backendPaneId: pane.backendPaneId,
       rendererMode: pane.rendererMode,
       receivedBytes: pane.receivedBytes,
-      ackedBytes: pane.ackedBytes,
+      parsedBytes: pane.parsedBytes,
+      ackCommittedBytes: pane.ackCommittedBytes,
+      sequenceGaps: pane.sequenceGaps,
     });
   }
 }

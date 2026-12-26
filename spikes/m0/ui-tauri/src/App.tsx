@@ -40,14 +40,14 @@ function PaneSurface({
   }, [controller, paneId]);
 
   useEffect(() => {
-    if (visible) {
-      requestAnimationFrame(() => {
-        controller.fitPane(paneId);
-        if (isActive) {
-          controller.focusPane(paneId);
-        }
-      });
-    }
+    if (!visible) return;
+    const rafId = requestAnimationFrame(() => {
+      controller.fitPane(paneId);
+      if (isActive) {
+        controller.focusPane(paneId);
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [controller, isActive, paneId, visible]);
 
   return (
@@ -66,7 +66,6 @@ function PaneSurface({
 
 export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [webglEnabled, setWebglEnabled] = useState(false);
   const [optionAsMeta, setOptionAsMeta] = useState(false);
   const [statsMap, setStatsMap] = useState<Record<string, PaneStats>>({});
 
@@ -90,7 +89,9 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState("tab-1");
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
-  const activeStats = activeTab ? statsMap[activeTab.activePaneId] : undefined;
+  const activePaneId = activeTab?.activePaneId ?? "";
+  const activeStats = activePaneId ? statsMap[activePaneId] : undefined;
+  const activeRenderer = activeStats?.rendererMode ?? controller.getRendererMode(activePaneId);
 
   const createNewTab = useCallback(() => {
     const tabId = nextId("tab");
@@ -108,87 +109,104 @@ export function App() {
     setActiveTabId(tabId);
   }, []);
 
-  const splitActiveTab = useCallback((direction: "horizontal" | "vertical") => {
-    setTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.id !== activeTabId) return tab;
-        if (tab.panes.length >= 2) {
-          return { ...tab, split: direction };
-        }
-        const secondPane = nextId("pane");
-        return {
-          ...tab,
-          split: direction,
-          panes: [...tab.panes, secondPane],
-          activePaneId: secondPane,
-        };
-      })
-    );
-  }, [activeTabId]);
+  const splitActiveTab = useCallback(
+    (direction: "horizontal" | "vertical") => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId) return tab;
+          if (tab.panes.length >= 2) {
+            return { ...tab, split: direction };
+          }
+          const secondPane = nextId("pane");
+          return {
+            ...tab,
+            split: direction,
+            panes: [...tab.panes, secondPane],
+            activePaneId: secondPane,
+          };
+        })
+      );
+    },
+    [activeTabId]
+  );
 
+  // Keep side effects (disposePane, statsMap cleanup) strictly outside React setTabs updater
   const closeActivePane = useCallback(() => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === activeTabId);
-      if (idx === -1) return prev;
-      const tab = prev[idx];
-      const paneToClose = tab.activePaneId;
-      controller.disposePane(paneToClose);
+    const idx = tabs.findIndex((t) => t.id === activeTabId);
+    if (idx === -1) return;
+    const tab = tabs[idx];
+    const paneToClose = tab.activePaneId;
 
-      if (tab.panes.length > 1) {
-        const remaining = tab.panes.filter((p) => p !== paneToClose);
-        const updated: TabModel = {
-          ...tab,
-          split: "none",
-          panes: remaining,
-          activePaneId: remaining[0],
-        };
-        const nextTabs = [...prev];
-        nextTabs[idx] = updated;
-        return nextTabs;
-      }
-
-      if (prev.length === 1) {
-        const freshPane = nextId("pane");
-        return [{ ...tab, panes: [freshPane], activePaneId: freshPane, split: "none" }];
-      }
-
-      const nextTabs = prev.filter((t) => t.id !== tab.id);
-      const fallbackTab = nextTabs[Math.max(0, idx - 1)];
-      setActiveTabId(fallbackTab.id);
-      return nextTabs;
+    controller.disposePane(paneToClose);
+    setStatsMap((prev) => {
+      const next = { ...prev };
+      delete next[paneToClose];
+      return next;
     });
-  }, [activeTabId, controller]);
+
+    if (tab.panes.length > 1) {
+      const remaining = tab.panes.filter((p) => p !== paneToClose);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tab.id ? { ...t, split: "none", panes: remaining, activePaneId: remaining[0] } : t
+        )
+      );
+      return;
+    }
+
+    if (tabs.length === 1) {
+      const freshPane = nextId("pane");
+      setTabs([{ ...tab, panes: [freshPane], activePaneId: freshPane, split: "none" }]);
+      return;
+    }
+
+    const nextTabs = tabs.filter((t) => t.id !== tab.id);
+    const fallbackTab = nextTabs[Math.max(0, idx - 1)];
+    setTabs(nextTabs);
+    setActiveTabId(fallbackTab.id);
+  }, [activeTabId, controller, tabs]);
 
   const setActivePaneInTab = useCallback((tabId: string, paneId: string) => {
-    setTabs((prev) =>
-      prev.map((t) => (t.id === tabId ? { ...t, activePaneId: paneId } : t))
-    );
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, activePaneId: paneId } : t)));
   }, []);
 
+  const menuActionsRef = useRef({ createNewTab, splitActiveTab, closeActivePane });
+  menuActionsRef.current = { createNewTab, splitActiveTab, closeActivePane };
+
   useEffect(() => {
-    const unlistenPromise = listen<string>("harborterm://menu-action", (event) => {
+    let cancelled = false;
+    let unlistenFn: (() => void) | null = null;
+    void listen<string>("harborterm://menu-action", (event) => {
       switch (event.payload) {
         case "new-tab":
-          createNewTab();
+          menuActionsRef.current.createNewTab();
           break;
         case "split-horizontal":
-          splitActiveTab("horizontal");
+          menuActionsRef.current.splitActiveTab("horizontal");
           break;
         case "split-vertical":
-          splitActiveTab("vertical");
+          menuActionsRef.current.splitActiveTab("vertical");
           break;
         case "close-pane":
-          closeActivePane();
+          menuActionsRef.current.closeActivePane();
           break;
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenFn = fn;
       }
     });
     return () => {
-      void unlistenPromise.then((fn) => fn());
+      cancelled = true;
+      unlistenFn?.();
     };
-  }, [closeActivePane, createNewTab, splitActiveTab]);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (!e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "\\") {
         e.preventDefault();
@@ -212,11 +230,9 @@ export function App() {
   }, [controller]);
 
   const handleToggleWebgl = () => {
-    const next = !webglEnabled;
-    setWebglEnabled(next);
-    if (activeTab) {
-      controller.toggleWebgl(activeTab.activePaneId, next);
-    }
+    if (!activePaneId) return;
+    const isCurrentlyWebgl = activeRenderer === "webgl";
+    controller.toggleWebgl(activePaneId, !isCurrentlyWebgl);
   };
 
   const handleToggleOptionMeta = () => {
@@ -251,14 +267,22 @@ export function App() {
           </button>
         </div>
         <div className="tb-actions">
-          <button className="tb-btn" onClick={() => splitActiveTab("horizontal")} title="Split Horizontal (⌘D)">
+          <button
+            className="tb-btn"
+            onClick={() => splitActiveTab("horizontal")}
+            title="Split Horizontal (⌘D)"
+          >
             ◫
           </button>
-          <button className="tb-btn" onClick={() => splitActiveTab("vertical")} title="Split Vertical (⇧⌘D)">
+          <button
+            className="tb-btn"
+            onClick={() => splitActiveTab("vertical")}
+            title="Split Vertical (⇧⌘D)"
+          >
             ⬓
           </button>
           <button className="tb-btn" onClick={handleToggleWebgl}>
-            WebGL: {webglEnabled ? "ON" : "OFF"}
+            WebGL: {activeRenderer === "webgl" ? "ON" : "OFF"}
           </button>
           <button className="tb-btn" onClick={handleToggleOptionMeta}>
             Opt=Meta: {optionAsMeta ? "ON" : "OFF"}
@@ -272,14 +296,14 @@ export function App() {
             <div className="sidebar-section">
               <div className="sidebar-title">HARBORTERM M0-A</div>
               <p className="sidebar-note">
-                Raw Binary IPC + Cumulative ACK Flow Control + Real Local PTY
+                Raw Binary IPC + Atomic Budget + Verified ACK + Local PTY
               </p>
             </div>
             <div className="sidebar-section">
               <div className="sidebar-title">ACTIVE PANE</div>
               <div className="metric-row">
                 <span>UI Pane</span>
-                <code>{activeTab?.activePaneId ?? "-"}</code>
+                <code>{activePaneId || "-"}</code>
               </div>
               <div className="metric-row">
                 <span>Backend ID</span>
@@ -287,15 +311,19 @@ export function App() {
               </div>
               <div className="metric-row">
                 <span>Renderer</span>
-                <code>{activeStats?.rendererMode ?? "default"}</code>
+                <code>{activeRenderer}</code>
               </div>
               <div className="metric-row">
                 <span>RX Bytes</span>
                 <code>{activeStats?.receivedBytes ?? 0}</code>
               </div>
               <div className="metric-row">
-                <span>ACKed Bytes</span>
-                <code>{activeStats?.ackedBytes ?? 0}</code>
+                <span>Parsed Bytes</span>
+                <code>{activeStats?.parsedBytes ?? 0}</code>
+              </div>
+              <div className="metric-row">
+                <span>ACK Committed</span>
+                <code>{activeStats?.ackCommittedBytes ?? 0}</code>
               </div>
             </div>
           </aside>

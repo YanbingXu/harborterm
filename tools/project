@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """HarborTerm unified project entrypoint (./tools/project).
 
-Per AGENTS.md:
-- `doctor` is strictly read-only and never installs dependencies.
-- Every verification produces sanitized, machine-readable evidence matching
-  acceptance/schemas/evidence.schema.json.
+Per AGENTS.md & Master Plan v3.0:
+- `doctor` is strictly read-only: NEVER writes files or installs dependencies.
+- Every verification writes to an immutable run directory under .artifacts/runs/
+  bound to full 40-char Git SHA, worktree cleanliness, and real build_profile.
+- Logs and evidence are sanitized before persistence.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
+import os
 import platform
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -22,14 +27,40 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS_DIR = REPO_ROOT / ".artifacts"
+RUNS_DIR = ARTIFACTS_DIR / "runs"
 VERSIONS_FILE = REPO_ROOT / "tools" / "versions.json"
 SSHD_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "sshd" / "fixture.py"
+M0A_DIR = REPO_ROOT / "spikes" / "m0" / "ui-tauri"
 CONTRACT_REVISION = "v3.0"
 
+SECRET_PATTERNS = [
+    re.compile(r"SECRET_TOKEN_[A-Za-z0-9_\-]+"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)(password|passphrase|otp|token)\s*[:=]\s*[^\s,;\"']+"),
+]
 
-def run_cmd(cmd: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+
+def sanitize_text(text: str) -> str:
+    cleaned = text
+    for pat in SECRET_PATTERNS:
+        cleaned = pat.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def run_cmd(
+    cmd: list[str],
+    timeout: float = 30.0,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except FileNotFoundError:
         return 127, "", f"not found: {cmd[0]}"
@@ -37,12 +68,33 @@ def run_cmd(cmd: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
         return 124, "", f"timeout after {timeout}s"
 
 
-def git_rev() -> str:
-    rc, out, _ = run_cmd(["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"])
-    return out if rc == 0 and out else "UNCOMMITTED"
+def cargo_bin() -> str:
+    found = shutil.which("cargo")
+    if found:
+        return found
+    candidate = Path.home() / ".cargo" / "bin" / "cargo"
+    return str(candidate) if candidate.exists() else "cargo"
 
 
-def detect_environment() -> dict[str, Any]:
+def git_full_sha() -> str:
+    rc, out, _ = run_cmd(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"])
+    return out if rc == 0 and len(out) == 40 else "UNCOMMITTED"
+
+
+def git_worktree_dirty() -> bool:
+    rc, out, _ = run_cmd(["git", "-C", str(REPO_ROOT), "status", "--porcelain"])
+    return rc != 0 or bool(out.strip())
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def detect_environment(build_profile: str) -> dict[str, Any]:
     rc_sw, sw_out, _ = run_cmd(["sw_vers", "-productVersion"])
     os_ver = f"macOS {sw_out}" if rc_sw == 0 and sw_out else platform.platform()
     rc_ssh, _, ssh_err = run_cmd(["ssh", "-V"])
@@ -51,52 +103,64 @@ def detect_environment() -> dict[str, Any]:
         "os": os_ver,
         "arch": platform.machine(),
         "ssh_version": ssh_ver,
-        "build_profile": "dev",
+        "build_profile": build_profile,
     }
+
+
+def create_run_dir(tag: str) -> Path:
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    sha = git_full_sha()[:8]
+    run_dir = RUNS_DIR / f"{stamp}-{tag}-{sha}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
 
 
 def make_evidence(
     test_id: str,
     result: str,
     attempts: int,
+    build_profile: str,
     metrics: dict[str, Any] | None = None,
     artifacts: list[str] | None = None,
     notes: str = "",
 ) -> dict[str, Any]:
-    rev = git_rev()
+    sha = git_full_sha()
+    dirty = git_worktree_dirty()
+    m = dict(metrics or {})
+    m["worktree_dirty"] = dirty
     rec: dict[str, Any] = {
         "test_id": test_id,
         "contract_revision": CONTRACT_REVISION,
-        "source_commit": rev,
-        "acceptance_revision": rev,
-        "fixture_revision": rev,
+        "source_commit": sha,
+        "acceptance_revision": sha,
+        "fixture_revision": sha,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "environment": detect_environment(),
+        "environment": detect_environment(build_profile),
         "result": result,
         "attempts": attempts,
-        "metrics": metrics or {},
+        "metrics": m,
         "artifacts": artifacts or [],
     }
     if notes:
-        rec["notes"] = notes
+        rec["notes"] = sanitize_text(notes)
     return rec
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
+    """Strictly read-only: NEVER writes files or directories."""
     versions = json.loads(VERSIONS_FILE.read_text(encoding="utf-8"))
-    env = detect_environment()
+    env = detect_environment("none")
     checks: dict[str, Any] = {}
 
     def check_bin(name: str, ver_cmd: list[str]) -> dict[str, Any]:
         path = shutil.which(name)
         if not path:
-            cargo_bin = Path.home() / ".cargo" / "bin" / name
-            if cargo_bin.exists():
-                path = str(cargo_bin)
+            cargo_candidate = Path.home() / ".cargo" / "bin" / name
+            if cargo_candidate.exists():
+                path = str(cargo_candidate)
         if not path:
             return {"status": "MISSING", "path": None, "version": None}
-        actual_cmd = [path, *ver_cmd[1:]]
-        rc, out, err = run_cmd(actual_cmd)
+        rc, out, err = run_cmd([path, *ver_cmd[1:]])
         ver = (out or err).splitlines()[0] if (out or err) else "unknown"
         return {"status": "OK" if rc == 0 else "ERROR", "path": path, "version": ver}
 
@@ -121,15 +185,27 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     xq_found = next((str(p) for p in xq_paths if p.exists()), None)
     checks["xquartz"] = {"status": "OK" if xq_found else "MISSING", "path": xq_found}
 
-    m0_0_ready = all(checks[k]["status"] == "OK" for k in ("git", "python3", "ssh", "sshd", "sftp_server"))
-    m0_a_ready = all(checks[k]["status"] == "OK" for k in ("node", "pnpm", "rustc", "cargo"))
-    m0_b_x11_ready = checks["xquartz"]["status"] == "OK"
+    os_major = 0
+    m = re.search(r"macOS\s+(\d+)", env["os"])
+    if m:
+        os_major = int(m.group(1))
+    platform_ok = env["arch"] == "arm64" and os_major >= versions["platform"]["os_min_major"]
+
+    m0_0_ready = platform_ok and all(
+        checks[k]["status"] == "OK" for k in ("git", "python3", "ssh", "sshd", "sftp_server")
+    )
+    m0_a_ready = platform_ok and all(
+        checks[k]["status"] == "OK" for k in ("node", "pnpm", "rustc", "cargo")
+    )
+    m0_b_x11_ready = platform_ok and checks["xquartz"]["status"] == "OK"
 
     report = {
         "command": "doctor",
         "readonly": True,
+        "files_written": 0,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "environment": env,
+        "platform_ok": platform_ok,
         "checks": checks,
         "readiness": {
             "M0-0": "READY" if m0_0_ready else "BLOCKED",
@@ -138,149 +214,242 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         },
         "missing_for_m0_next": [k for k in ("rustc", "cargo", "pnpm", "xquartz") if checks[k]["status"] != "OK"],
     }
-
-    out_dir = ARTIFACTS_DIR / "m0-0"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / "doctor.json"
-    out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
     print(json.dumps(report, indent=2))
     return 0 if m0_0_ready else 1
 
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     plan = [
-        "1. Rust 工具链 (rustup + stable rustc/cargo): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y",
-        "2. pnpm 包管理器: brew install pnpm  (或 corepack enable)",
+        "1. Rust 工具链 (rustup): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y",
+        "2. pnpm 包管理器: brew install pnpm",
         "3. XQuartz (用于 M0-B X11 转发预研): brew install --cask xquartz",
     ]
     print("HarborTerm bootstrap plan (requires explicit human authorization):")
     for line in plan:
         print(f"  {line}")
     if not args.yes:
-        print("\n[BLOCKED] No changes made. Re-run with explicit user authorization outside sandbox if needed.")
+        print("\n[BLOCKED] No changes made.")
         return 2
-    print("\n[INFO] Automatic installation is intentionally guarded; run authorized steps explicitly.")
-    return 0
+    print("\n[BLOCKED] Automatic system installation is intentionally disabled; run authorized commands explicitly.")
+    return 2
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    if args.suite == "ssh":
+        rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"], timeout=30.0)
+        print(sanitize_text(out or err))
+        return rc
+
+    if args.suite == "unit":
+        run_dir = create_run_dir("unit")
+        manifest = M0A_DIR / "src-tauri" / "Cargo.toml"
+
+        # Ensure frontend dist exists before Rust custom-protocol build/test (P1-10)
+        rc_build, out_build, err_build = run_cmd(["pnpm", "--dir", str(M0A_DIR), "build"], timeout=60.0)
+        rc_rust, out_rust, err_rust = (1, "", "skipped due to frontend build failure")
+        if rc_build == 0:
+            rc_rust, out_rust, err_rust = run_cmd(
+                [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(manifest), "--", "--nocapture"],
+                timeout=120.0,
+            )
+
+        ok = rc_build == 0 and rc_rust == 0
+        log_path = run_dir / "unit-test.log"
+        log_path.write_text(
+            sanitize_text(
+                f"=== FRONTEND BUILD & TYPECHECK ===\n{out_build}\n{err_build}\n"
+                f"=== RUST RELEASE TESTS ===\n{out_rust}\n{err_rust}\n"
+            ),
+            encoding="utf-8",
+        )
+        rec = make_evidence(
+            test_id="M0-A-UNIT",
+            result="PASS" if ok else "FAIL",
+            attempts=1,
+            build_profile="release",
+            metrics={
+                "frontend_build_exit_code": rc_build,
+                "rust_release_test_exit_code": rc_rust,
+            },
+            artifacts=[str(log_path.relative_to(REPO_ROOT))],
+        )
+        ev_path = run_dir / "evidence.json"
+        ev_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rec, indent=2))
+        return 0 if ok else 1
+
+    rec = make_evidence(
+        test_id=f"TEST-{args.suite.upper()}",
+        result="NOT_RUN",
+        attempts=0,
+        build_profile="none",
+        notes=f"Test suite '{args.suite}' will be enabled in M0-B/M0-C.",
+    )
+    print(json.dumps(rec, indent=2))
+    return 2
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    if args.profile == "release":
+        run_dir = create_run_dir("build-release")
+        env = os.environ.copy()
+        cargo_dir = str(Path.home() / ".cargo" / "bin")
+        env["PATH"] = f"{cargo_dir}:{env.get('PATH', '')}"
+
+        rc, out, err = run_cmd(
+            ["pnpm", "--dir", str(M0A_DIR), "tauri", "build", "--bundles", "app", "--", "--offline"],
+            timeout=180.0,
+            env=env,
+        )
+        log_path = run_dir / "build-release.log"
+        log_path.write_text(sanitize_text(f"{out}\n{err}\n"), encoding="utf-8")
+
+        app_bundle = M0A_DIR / "src-tauri" / "target" / "release" / "bundle" / "macos" / "HarborTerm M0-A.app"
+        bin_path = app_bundle / "Contents" / "MacOS" / "harborterm-m0-a"
+        plist_path = app_bundle / "Contents" / "Info.plist"
+
+        d1_checks: dict[str, Any] = {"build_exit_code": rc}
+        d1_ok = False
+        if rc == 0 and bin_path.exists() and plist_path.exists():
+            # Seal full .app bundle with ad-hoc signature for D1 local verification
+            rc_sign, _, err_sign = run_cmd(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)])
+            rc_ver, _, err_ver = run_cmd(["codesign", "--verify", "--deep", "--strict", str(app_bundle)])
+
+            with plist_path.open("rb") as pf:
+                plist = plistlib.load(pf)
+            min_ver = str(plist.get("LSMinimumSystemVersion", ""))
+
+            # Verify zero e2e-test / WebDriver symbols in production binary
+            raw_bin = bin_path.read_bytes()
+            has_webdriver = b"tauri-plugin-webdriver" in raw_bin or b"e2e_test" in raw_bin
+
+            d1_checks.update(
+                {
+                    "binary_sha256": sha256_file(bin_path),
+                    "binary_bytes": bin_path.stat().st_size,
+                    "ls_minimum_system_version": min_ver,
+                    "min_version_ok": min_ver == "15.0",
+                    "codesign_sealed_ok": rc_sign == 0 and rc_ver == 0,
+                    "codesign_error": sanitize_text(err_sign or err_ver),
+                    "test_bridge_absent": not has_webdriver,
+                }
+            )
+            d1_ok = (
+                d1_checks["min_version_ok"]
+                and d1_checks["codesign_sealed_ok"]
+                and d1_checks["test_bridge_absent"]
+            )
+
+        rec = make_evidence(
+            test_id="M0-D-D1-BUILD",
+            result="PASS" if d1_ok else "FAIL",
+            attempts=1,
+            build_profile="release",
+            metrics=d1_checks,
+            artifacts=[str(log_path.relative_to(REPO_ROOT))],
+        )
+        (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rec, indent=2))
+        return 0 if d1_ok else 1
+    return 1
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     target = args.target.lower()
     if target == "m0-0":
-        out_dir = ARTIFACTS_DIR / "m0-0"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = create_run_dir("verify-m0-0")
         records: list[dict[str, Any]] = []
 
-        # F01: Git repo & frozen contracts present
-        required_files = [
-            "AGENTS.md", "PRODUCT.md", "DESIGN.md", "ARCHITECTURE.md",
-            "SECURITY.md", "RELEASE.md", "LICENSE", "acceptance/manifest.yaml",
-            "contracts/session.md", "contracts/terminal.md", "contracts/files.md",
-        ]
-        missing_files = [f for f in required_files if not (REPO_ROOT / f).exists()]
-        git_ok = (REPO_ROOT / ".git").exists()
-        f01_ok = git_ok and not missing_files
+        # F01: Honest check — full 3x clean-checkout build not yet automated here -> NOT_RUN
         records.append(
             make_evidence(
                 test_id="M0-0-F01",
-                result="PASS" if f01_ok else "FAIL",
-                attempts=1,
-                metrics={"git_initialized": git_ok, "missing_contract_files": missing_files},
-                artifacts=[".artifacts/m0-0/doctor.json"],
+                result="NOT_RUN",
+                attempts=0,
+                build_profile="release",
+                notes="Requires 3x clean git worktree checkout reproducible build harness (not faked by checking .git).",
             )
         )
 
-        # F02 & F03: 3 consecutive isolated sshd runs (includes negative host-key mismatch check)
+        # F02: Run 3x local sshd smoke fixture, honestly report INCONCLUSIVE until Jump/PAM/X11 fixtures exist
         rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "3"], timeout=60.0)
-        fixture_log = out_dir / "sshd-fixture-3x.json"
-        fixture_log.write_text((out or err) + "\n", encoding="utf-8")
+        fixture_log = run_dir / "sshd-smoke-3x.json"
+        fixture_log.write_text(sanitize_text((out or err) + "\n"), encoding="utf-8")
         parsed: dict[str, Any] = {}
         try:
             parsed = json.loads(out) if out else {}
         except json.JSONDecodeError:
-            parsed = {"ok": False, "raw_error": err}
+            parsed = {"ok": False}
 
-        f02_ok = rc == 0 and bool(parsed.get("ok"))
+        results_list = parsed.get("results", [])
+        smoke_ok = rc == 0 and bool(parsed.get("ok")) and len(results_list) == 3
         records.append(
             make_evidence(
                 test_id="M0-0-F02",
-                result="PASS" if f02_ok else "FAIL",
+                result="INCONCLUSIVE" if smoke_ok else "FAIL",
                 attempts=3,
-                metrics={"consecutive_runs": 3, "all_runs_passed": f02_ok},
-                artifacts=[".artifacts/m0-0/sshd-fixture-3x.json"],
-            )
-        )
-        neg_ok = f02_ok and all(
-            r.get("test", {}).get("metrics", {}).get("negative_host_key_blocked") is True
-            for r in parsed.get("results", [])
-        )
-        records.append(
-            make_evidence(
-                test_id="M0-0-F03",
-                result="PASS" if neg_ok else "FAIL",
-                attempts=3,
-                metrics={"negative_host_key_blocked_all_runs": neg_ok},
-                artifacts=[".artifacts/m0-0/sshd-fixture-3x.json"],
+                build_profile="none",
+                metrics={
+                    "local_sshd_smoke_3x_passed": smoke_ok,
+                    "runs_recorded": len(results_list),
+                    "missing_matrix_components": ["bastion_jump", "pam_kbd_interactive", "x11_gui_target"],
+                },
+                artifacts=[str(fixture_log.relative_to(REPO_ROOT))],
+                notes="Local single-sshd pubkey/SFTP smoke passed 3/3, but full Jump/PAM/X11 matrix is pending.",
             )
         )
 
-        evidence_path = out_dir / "evidence.json"
-        evidence_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        # F03: Deliberate failure + secret redaction verification
+        fake_secret = "SECRET_TOKEN_HARBORTERM_TEST_9981"
+        raw_failure = f"simulated failure with password={fake_secret} and token={fake_secret}"
+        sanitized_ev = make_evidence(
+            test_id="M0-0-F03-SIMULATED-FAILURE",
+            result="FAIL",
+            attempts=1,
+            build_profile="none",
+            notes=raw_failure,
+        )
+        sim_path = run_dir / "f03-failure-sample.json"
+        sim_text = json.dumps(sanitized_ev, indent=2) + "\n"
+        sim_path.write_text(sim_text, encoding="utf-8")
+        f03_ok = sanitized_ev["result"] == "FAIL" and (fake_secret not in sim_text) and ("[REDACTED]" in sim_text)
+        records.append(
+            make_evidence(
+                test_id="M0-0-F03",
+                result="PASS" if f03_ok else "FAIL",
+                attempts=1,
+                build_profile="none",
+                metrics={
+                    "failure_record_emitted": sanitized_ev["result"] == "FAIL",
+                    "secret_leaked": fake_secret in sim_text,
+                    "redaction_verified": "[REDACTED]" in sim_text,
+                },
+                artifacts=[str(sim_path.relative_to(REPO_ROOT))],
+            )
+        )
+
+        ev_path = run_dir / "evidence.json"
+        ev_path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
         all_pass = all(r["result"] == "PASS" for r in records)
-        print(json.dumps({"milestone": "M0-0", "result": "PASS" if all_pass else "FAIL", "records": records}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "milestone": "M0-0",
+                    "result": "PASS" if all_pass else "INCONCLUSIVE",
+                    "run_dir": str(run_dir.relative_to(REPO_ROOT)),
+                    "records": records,
+                },
+                indent=2,
+            )
+        )
         return 0 if all_pass else 1
 
     rec = make_evidence(
         test_id=f"VERIFY-{target.upper()}",
         result="NOT_RUN",
         attempts=0,
-        notes=f"Milestone {target} verification is not implemented yet (currently in M0-0).",
-    )
-    print(json.dumps(rec, indent=2))
-    return 2
-
-
-def cargo_bin() -> str:
-    found = shutil.which("cargo")
-    if found:
-        return found
-    candidate = Path.home() / ".cargo" / "bin" / "cargo"
-    return str(candidate) if candidate.exists() else "cargo"
-
-
-def cmd_test(args: argparse.Namespace) -> int:
-    if args.suite == "ssh":
-        rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"], timeout=30.0)
-        print(out or err)
-        return rc
-    if args.suite == "unit":
-        m0a_dir = REPO_ROOT / "spikes" / "m0" / "ui-tauri"
-        manifest = m0a_dir / "src-tauri" / "Cargo.toml"
-        rc_rust, out_rust, err_rust = run_cmd(
-            [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(manifest), "--", "--nocapture"],
-            timeout=120.0,
-        )
-        rc_ts, out_ts, err_ts = run_cmd(["pnpm", "--dir", str(m0a_dir), "typecheck"], timeout=60.0)
-        ok = rc_rust == 0 and rc_ts == 0
-        out_dir = ARTIFACTS_DIR / "m0-a"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        log_path = out_dir / "unit-test.log"
-        log_path.write_text(f"=== RUST ===\n{out_rust}\n{err_rust}\n=== TS ===\n{out_ts}\n{err_ts}\n", encoding="utf-8")
-        rec = make_evidence(
-            test_id="M0-A-UNIT",
-            result="PASS" if ok else "FAIL",
-            attempts=1,
-            metrics={"rust_exit_code": rc_rust, "ts_typecheck_exit_code": rc_ts},
-            artifacts=[".artifacts/m0-a/unit-test.log"],
-        )
-        (out_dir / "unit-evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(rec, indent=2))
-        return 0 if ok else 1
-    rec = make_evidence(
-        test_id=f"TEST-{args.suite.upper()}",
-        result="NOT_RUN",
-        attempts=0,
-        notes=f"Test suite '{args.suite}' will be enabled in M0-B/M0-C.",
+        build_profile="none",
+        notes=f"Milestone {target} full gate verification is not wired yet.",
     )
     print(json.dumps(rec, indent=2))
     return 2
@@ -291,7 +460,8 @@ def cmd_not_implemented(name: str) -> int:
         test_id=name.upper(),
         result="NOT_RUN",
         attempts=0,
-        notes=f"Command '{name}' is registered per AGENTS.md and will be wired in M0-A/M0-D.",
+        build_profile="none",
+        notes=f"Command '{name}' is registered per AGENTS.md and pending M0-B/M0-C.",
     )
     print(json.dumps(rec, indent=2))
     return 2
@@ -299,8 +469,8 @@ def cmd_not_implemented(name: str) -> int:
 
 def cmd_evidence(args: argparse.Namespace) -> int:
     if args.action == "collect":
-        found = sorted(str(p.relative_to(REPO_ROOT)) for p in ARTIFACTS_DIR.rglob("*.json")) if ARTIFACTS_DIR.exists() else []
-        print(json.dumps({"artifacts_root": ".artifacts", "evidence_files": found}, indent=2))
+        found = sorted(str(p.relative_to(REPO_ROOT)) for p in RUNS_DIR.rglob("evidence.json")) if RUNS_DIR.exists() else []
+        print(json.dumps({"runs_root": ".artifacts/runs", "evidence_files": found}, indent=2))
         return 0
     return 1
 
@@ -309,7 +479,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="./tools/project", description="HarborTerm unified project entrypoint")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("doctor", help="Read-only environment diagnostics")
+    sub.add_parser("doctor", help="Strictly read-only environment diagnostics")
     p_boot = sub.add_parser("bootstrap", help="Show authorized environment bootstrap plan")
     p_boot.add_argument("--yes", action="store_true", help="Acknowledge bootstrap plan")
 
@@ -340,7 +510,7 @@ def main() -> int:
     if args.command == "benchmark":
         return cmd_not_implemented(f"benchmark-{args.suite}")
     if args.command == "build":
-        return cmd_not_implemented(f"build-{args.profile}")
+        return cmd_build(args)
     if args.command == "evidence":
         return cmd_evidence(args)
     return 1
