@@ -22,6 +22,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 sha2 = "0.10"
 
 [features]
-default = []
+default = ["custom-protocol"]
+# Embed frontendDist into the binary so standalone release builds never depend on localhost:1420
+custom-protocol = ["tauri/custom-protocol"]
 # Non-default test feature per RELEASE.md: physically excluded from production builds
 e2e-test = []
