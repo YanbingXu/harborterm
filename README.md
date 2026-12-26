@@ -2,12 +2,18 @@
 
 > 面向 macOS（Apple Silicon `arm64`，macOS 15+）的开源 SSH 终端 + SFTP 侧边栏强联动远程工作站（Apache-2.0）。
 
+## 项目背景与开发方式
+
+HarborTerm 源于用户希望在 Mac 上使用 MobaXterm 工作体验的需求。项目选择独立开发 macOS 同类产品，围绕会话管理、SSH 终端、联动 SFTP、文件传输和 X11/Linux GUI/EDA 工作流逐步交付，并做好 Mac 的原生交互。产品背景与版本边界见 [PRODUCT.md](./PRODUCT.md)。
+
+**先理解任务，再检索有效且持续维护的开源项目与社区，核验实际可行性，比较参考、复用、二次开发和继续自研，再进入实现。** 维护历史短可以接受，重点核验当前维护状态与核心功能可用性。具体要求见 [开源调研与复用规范](./docs/OPEN_SOURCE_RESEARCH.md)，所有 Agent 同时遵循 [AGENTS.md](./AGENTS.md)。
+
 ## 当前阶段
 
-**M0 预研收口中（M0-0 证据链加固 + M0-A 原型已可真机运行）**
+**M0 预研进行中（M0-0 基础与验收执行链尚未收口，M0-A 本地终端原型已可构建）**
 - 冻结文档与契约：Master Plan v3.0 已落盘。
 - M0-A 原型（`spikes/m0/ui-tauri`）：Tauri v2 + `xterm.js` + `portable-pty`、36B Raw Binary 帧与原子背压流控，已打包 10 MiB macOS 15+ `.app`。
-- 下一步：接入 M0-C（WDIO Embedded + XCUIAutomation）完成真机 GUI/IME 闭环，以及 M0-B（`russh` vs `OpenSSH` + X11 专项对照）。
+- 已完成本轮项目级开源筛选与最小构建实验：[开源调研与路线比较](./docs/research/open-source-landscape-2026-12-26.md)。Termalith / Runic 源码构建通过；NimbusTerm 完整构建失败、核心自测通过。当前进入 **Termalith 真实核心旅程与改造成本验证**，验证完成后拍板“基于 Termalith 二开”或“模块复用 + HarborTerm 自研”。完整 `verify m0` 仍为 `NOT_RUN`。
 
 ## 统一入口
 

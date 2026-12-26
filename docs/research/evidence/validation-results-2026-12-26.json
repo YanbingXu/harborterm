@@ -1,0 +1,512 @@
+{
+  "research_scope": "source survey and build feasibility; not independent product acceptance",
+  "functional_interoperability": "NOT_RUN",
+  "native_gui_ime": "NOT_RUN",
+  "x11_gui": "BLOCKED",
+  "records": [
+    {
+      "evidence_path": ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-NIMBUSTERM-FETCH",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:36:46.618599+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "release"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "maestro-37/nimbusterm",
+          "candidate_commit": "bca25005e206c5af52ce95dcd5467cc019a0e9d7",
+          "candidate_source_dir": ".artifacts/research/sources/nimbusterm-bca25005e206",
+          "source_snapshot_sha256": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "download_url": "https://codeload.github.com/maestro-37/nimbusterm/tar.gz/bca25005e206c5af52ce95dcd5467cc019a0e9d7",
+          "archive_sha256": "540372e36cb0f3b04b38a81450ca7634944251326b2b7c131d7d9c2dcbd32d06",
+          "archive_bytes": 5143011,
+          "upstream_license_sha256": "fceff2ba2ef7f85e4a050c6f5bc4fd16d1a3f1c33caf49f5f7f0653a3ade46fa",
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/upstream.tar.gz"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-RUNIC-SSH-FETCH",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:36:48.485779+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "dev"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "marciopaiva/runic-ssh",
+          "candidate_commit": "bf136f31e0eac9d96d936b90c5f9f0a676d8e726",
+          "candidate_source_dir": ".artifacts/research/sources/runic-ssh-bf136f31e0ea",
+          "source_snapshot_sha256": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "download_url": "https://codeload.github.com/marciopaiva/runic-ssh/tar.gz/bf136f31e0eac9d96d936b90c5f9f0a676d8e726",
+          "archive_sha256": "f4fb44693148a50ba23bb7c83614d9ce6b1764392b4e72f61a14f770eed93cef",
+          "archive_bytes": 5610600,
+          "upstream_license_sha256": "e9b05f69f9b083e1f13275bc46602ea5252a2257ead21fb09f4f16fea65cf0ac",
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/upstream.tar.gz"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-NIMBUSTERM-BUILD",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:38:37.192372+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "release"
+        },
+        "result": "FAIL",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "maestro-37/nimbusterm",
+          "candidate_commit": "bca25005e206c5af52ce95dcd5467cc019a0e9d7",
+          "candidate_source_dir": ".artifacts/research/sources/nimbusterm-bca25005e206",
+          "source_snapshot_sha256": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "upstream_archive_sha256": "540372e36cb0f3b04b38a81450ca7634944251326b2b7c131d7d9c2dcbd32d06",
+          "steps": [
+            {
+              "command": [
+                "swift",
+                "build",
+                "-c",
+                "release",
+                "--force-resolved-versions",
+                "--product",
+                "NimbusTerm"
+              ],
+              "exit_code": 1,
+              "elapsed_seconds": 36.346,
+              "result": "FAIL"
+            }
+          ],
+          "remaining_steps_not_run": 2,
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/step-1.log"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-RUNIC-SSH-BUILD",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:40:03.241184+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "dev"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "marciopaiva/runic-ssh",
+          "candidate_commit": "bf136f31e0eac9d96d936b90c5f9f0a676d8e726",
+          "candidate_source_dir": ".artifacts/research/sources/runic-ssh-bf136f31e0ea",
+          "source_snapshot_sha256": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "upstream_archive_sha256": "f4fb44693148a50ba23bb7c83614d9ce6b1764392b4e72f61a14f770eed93cef",
+          "steps": [
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@11.22.0",
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 8.906,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@11.22.0",
+                "pnpm",
+                "typecheck"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 4.73,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@11.22.0",
+                "pnpm",
+                "build"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 4.486,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                "src-tauri/Cargo.toml"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 52.513,
+              "result": "PASS"
+            }
+          ],
+          "remaining_steps_not_run": 0,
+          "candidate_binary_sha256": "f366991b23a116f0f5d1f97b4b337df1541495b9f855b75278e9003bd5856b14",
+          "candidate_binary_bytes": 56645560,
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-1.log",
+          ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-2.log",
+          ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-3.log",
+          ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-4.log"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-TERMALITH-FETCH",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:41:06.616253+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "dev"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "mehaskari/Termalith",
+          "candidate_commit": "43c629a726df285d16d00226d673436e685a76f5",
+          "candidate_source_dir": ".artifacts/research/sources/termalith-43c629a726df",
+          "source_snapshot_sha256": "4dccdab3dbac96da2748dd4c1ea83312ef746fd25fcb57b0587de67c810ac92d",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "download_url": "https://codeload.github.com/mehaskari/Termalith/tar.gz/43c629a726df285d16d00226d673436e685a76f5",
+          "archive_sha256": "7bb33ea2ba8ca46e47085808f3cef9451efdf602c81bb8e7284b4ca847ce044e",
+          "archive_bytes": 3596019,
+          "upstream_license_sha256": "11aa9ba67ab9c2eba7c5da5343a174b5a2db3d69eb88e59e07f7c11954895e36",
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/upstream.tar.gz"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-TERMALITH-BUILD",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:42:30.270331+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "dev"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "mehaskari/Termalith",
+          "candidate_commit": "43c629a726df285d16d00226d673436e685a76f5",
+          "candidate_source_dir": ".artifacts/research/sources/termalith-43c629a726df",
+          "source_snapshot_sha256": "4dccdab3dbac96da2748dd4c1ea83312ef746fd25fcb57b0587de67c810ac92d",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "upstream_archive_sha256": "7bb33ea2ba8ca46e47085808f3cef9451efdf602c81bb8e7284b4ca847ce044e",
+          "steps": [
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@12.16.1",
+                "pnpm",
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 9.568,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@12.16.1",
+                "pnpm",
+                "--filter",
+                "@termalith/desktop",
+                "typecheck"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 2.207,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "npx",
+                "--yes",
+                "--package=pnpm@12.16.1",
+                "pnpm",
+                "--filter",
+                "@termalith/desktop",
+                "build"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 2.437,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "build",
+                "--locked",
+                "-p",
+                "termalith-desktop"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 52.148,
+              "result": "PASS"
+            }
+          ],
+          "remaining_steps_not_run": 0,
+          "candidate_binary_sha256": "fa78a167d57921a838508148baa835f5bdf9da4996285546bcccbfc37d24952c",
+          "candidate_binary_bytes": 154616800,
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-1.log",
+          ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-2.log",
+          ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-3.log",
+          ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-4.log"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-TERMALITH-TEST",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:44:03.159311+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "dev"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "mehaskari/Termalith",
+          "candidate_commit": "43c629a726df285d16d00226d673436e685a76f5",
+          "candidate_source_dir": ".artifacts/research/sources/termalith-43c629a726df",
+          "source_snapshot_sha256": "fa371c45785728f57adfe38f1582bdcfaecde7a8ab2a1de2722b54edb76c61e2",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "upstream_archive_sha256": "7bb33ea2ba8ca46e47085808f3cef9451efdf602c81bb8e7284b4ca847ce044e",
+          "steps": [
+            {
+              "command": [
+                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "test",
+                "--locked",
+                "-p",
+                "protocol-ssh",
+                "--lib",
+                "x11::tests"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 15.16,
+              "result": "PASS"
+            }
+          ],
+          "remaining_steps_not_run": 0,
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/step-1.log"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    },
+    {
+      "evidence_path": ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/evidence.json",
+      "record": {
+        "test_id": "RESEARCH-NIMBUSTERM-TEST",
+        "contract_revision": "v3.0",
+        "source_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "acceptance_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "fixture_revision": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+        "timestamp_utc": "2026-12-26T04:43:51.875023+00:00",
+        "environment": {
+          "os": "macOS 15.7.4",
+          "arch": "arm64",
+          "ssh_version": "OpenSSH_9.9p2, LibreSSL 3.3.6",
+          "build_profile": "release"
+        },
+        "result": "PASS",
+        "attempts": 1,
+        "metrics": {
+          "candidate_repository": "maestro-37/nimbusterm",
+          "candidate_commit": "bca25005e206c5af52ce95dcd5467cc019a0e9d7",
+          "candidate_source_dir": ".artifacts/research/sources/nimbusterm-bca25005e206",
+          "source_snapshot_sha256": "fa371c45785728f57adfe38f1582bdcfaecde7a8ab2a1de2722b54edb76c61e2",
+          "gui_executed": false,
+          "ssh_executed": false,
+          "scope": "source acquisition or build feasibility only; not HarborTerm acceptance",
+          "upstream_archive_sha256": "540372e36cb0f3b04b38a81450ca7634944251326b2b7c131d7d9c2dcbd32d06",
+          "steps": [
+            {
+              "command": [
+                "swift",
+                "build",
+                "-c",
+                "release",
+                "--force-resolved-versions",
+                "--product",
+                "NimbusCoreSelfTest"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 2.446,
+              "result": "PASS"
+            },
+            {
+              "command": [
+                "/Users/yanbing.xu/Desktop/mobaxterm-mac/.artifacts/research/sources/nimbusterm-bca25005e206/.build/release/NimbusCoreSelfTest"
+              ],
+              "exit_code": 0,
+              "elapsed_seconds": 0.554,
+              "result": "PASS"
+            }
+          ],
+          "remaining_steps_not_run": 0,
+          "worktree_dirty": true
+        },
+        "artifacts": [
+          ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/source-snapshot.json",
+          ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/step-1.log",
+          ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/step-2.log"
+        ],
+        "notes": "M0 open-source feasibility; not a production feature or independent SSH/GUI acceptance."
+      }
+    }
+  ],
+  "artifact_sha256": {
+    ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/evidence.json": "4f9e68706705568071224d4c9f048125b59ed76c22dc0ba5a864deb4f688c116",
+    ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/source-snapshot.json": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+    ".artifacts/runs/20261226T043644Z-research-fetch-nimbusterm-9913f135/upstream.tar.gz": "540372e36cb0f3b04b38a81450ca7634944251326b2b7c131d7d9c2dcbd32d06",
+    ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/evidence.json": "dabe8c95700ab332e2c04ac0fe3ac6b393746bf9bb6a58459a72fe2c4f8f6ac7",
+    ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/source-snapshot.json": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+    ".artifacts/runs/20261226T043646Z-research-fetch-runic-ssh-9913f135/upstream.tar.gz": "f4fb44693148a50ba23bb7c83614d9ce6b1764392b4e72f61a14f770eed93cef",
+    ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/evidence.json": "f877a5260ab7814cc8f00cbab708ff1e1a9711405d819e8f9c9f735f217912f2",
+    ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/source-snapshot.json": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+    ".artifacts/runs/20261226T043800Z-research-build-nimbusterm-9913f135/step-1.log": "b11c99c7901c204d5c94eb5470fe88cb894d74a3da26cb2191850bf51fd36098",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/evidence.json": "ac819e5dea639c01700394f1f9a381d3c3f1e156e46ee8aa22ca48192417acd9",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/source-snapshot.json": "97f7d7e575a5c9ea0588fbc4a922766c65d29c15d922616d94d67eab7191cc6f",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-1.log": "5aa7127cbf1c1f6e2c3a97dd13947431170d0d3d8078965f0ee2769ac1af50a0",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-2.log": "1cfdfe2005224fb306c869114793384ef8d053d4a9f4fe03044af5822b34e18b",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-3.log": "cd7d892bf8bc151f19666e525c3b111c7641045060fa90886964285db73f20b9",
+    ".artifacts/runs/20261226T043852Z-research-build-runic-ssh-9913f135/step-4.log": "67824845ec0839a143a801b3f8d4c0d60c5c1f22305a07cc1b76266ca5c044a9",
+    ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/evidence.json": "d01f46392458caa9ce42419616782248e8b45770990a34f145d552d0e58d30f8",
+    ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/source-snapshot.json": "4dccdab3dbac96da2748dd4c1ea83312ef746fd25fcb57b0587de67c810ac92d",
+    ".artifacts/runs/20261226T044104Z-research-fetch-termalith-9913f135/upstream.tar.gz": "7bb33ea2ba8ca46e47085808f3cef9451efdf602c81bb8e7284b4ca847ce044e",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/evidence.json": "9868a9b6ddbb8c3de3cde00dabc17a55d8e8c6c4a3196c82907f2f6429a95d79",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/source-snapshot.json": "4dccdab3dbac96da2748dd4c1ea83312ef746fd25fcb57b0587de67c810ac92d",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-1.log": "a96394886337db9be8f97e55fbb4e1259354ff4f74b05005f56cf92c6a2246ae",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-2.log": "8366207267355d3e3d5bf3bf6e8c94c5f93f6078c34f08973fa2b38cdda6cc92",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-3.log": "b896d395d2527d768dcaecdef724b6b6867e7b414ed5669420912f417a2f081e",
+    ".artifacts/runs/20261226T044123Z-research-build-termalith-9913f135/step-4.log": "039dfd81adea02217dd0f1f150ce7e3ca519d7251cd63af1cf7f9f55417abfb8",
+    ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/evidence.json": "2e9adc273c7ff939253639e3e0e75c09d6114722cd8b04a85a9a448b0a68e894",
+    ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/source-snapshot.json": "fa371c45785728f57adfe38f1582bdcfaecde7a8ab2a1de2722b54edb76c61e2",
+    ".artifacts/runs/20261226T044347Z-research-test-termalith-9913f135/step-1.log": "f2722f4df083457c3e4ede9ff00dadd8b2387f14a62eec8a8da83681a4e91424",
+    ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/evidence.json": "615afbe5b2a72962fa2119d79f60d3021efde7ce796d5ec0f888731241bf6571",
+    ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/source-snapshot.json": "fa371c45785728f57adfe38f1582bdcfaecde7a8ab2a1de2722b54edb76c61e2",
+    ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/step-1.log": "a763ad3eda429f30ff247681237aaf1b52900ef693414e5e7096e551f6258b6a",
+    ".artifacts/runs/20261226T044348Z-research-test-nimbusterm-9913f135/step-2.log": "404008ef8191f45dfec62581d9f19010df60e879c365b3652960f02fd4c9b8e3",
+    ".artifacts/research/sources/runic-ssh-bf136f31e0ea/src-tauri/target/debug/runic-ssh": "f366991b23a116f0f5d1f97b4b337df1541495b9f855b75278e9003bd5856b14",
+    ".artifacts/research/sources/termalith-43c629a726df/target/debug/termalith-desktop": "fa78a167d57921a838508148baa835f5bdf9da4996285546bcccbfc37d24952c"
+  }
+}

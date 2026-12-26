@@ -1,0 +1,615 @@
+{
+  "retrieved_date": "2026-12-26",
+  "purpose": "HarborTerm M0 open-source survey; maintenance age is not an admission gate",
+  "base_commit": "9913f135b0b68eb45e9a0a4169ca80d666e80cde",
+  "criteria": {
+    "minimum_project_age": null,
+    "current_maintenance_required": true,
+    "core_functionality_required": true,
+    "build_success_is_not_runtime_acceptance": true
+  },
+  "repositories": [
+    {
+      "repository": "electerm/electerm",
+      "url": "https://github.com/electerm/electerm",
+      "description": "Free and open-sourced terminal/ssh/sftp/ftp/telnet/serialport/RDP/VNC/Spice client(Linux, Mac, Windows, Android, HarmonyOS, iOS)",
+      "created_at": "2017-10-07T09:54:11Z",
+      "pushed_at": "2026-12-26T02:14:09Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "MIT",
+      "head_sha": "2d3718ee37b8039db5145c4777d4c53091c4d153",
+      "head_message": "Bracket IPv6 destinations in HTTP CONNECT and native RDP files",
+      "license_file": {
+        "url": "https://github.com/electerm/electerm/blob/master/LICENSE",
+        "blob_sha": "1ada74532acb77a062007cedf3bab32eb437d08c",
+        "first_line": "The MIT License (MIT)"
+      },
+      "latest_release": {
+        "tag": "v6.8.6",
+        "published_at": "2026-12-22T01:00:27Z",
+        "prerelease": false,
+        "url": "https://github.com/electerm/electerm/releases/tag/v6.8.6",
+        "mac_assets": [
+          {
+            "name": "electerm-6.8.6-mac-arm64.dmg",
+            "size": 122981462,
+            "url": "https://github.com/electerm/electerm/releases/download/v6.8.6/electerm-6.8.6-mac-arm64.dmg"
+          },
+          {
+            "name": "electerm-6.8.6-mac-arm64.dmg.blockmap",
+            "size": 130051,
+            "url": "https://github.com/electerm/electerm/releases/download/v6.8.6/electerm-6.8.6-mac-arm64.dmg.blockmap"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "Eugeny/tabby",
+      "url": "https://github.com/Eugeny/tabby",
+      "description": "A terminal for a more modern age",
+      "created_at": "2016-12-23T09:06:10Z",
+      "pushed_at": "2026-12-23T20:29:12Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "MIT",
+      "head_sha": "4f0654da4b95ed5b68a34abd09e15d268535c82d",
+      "head_message": "Convert more buttons and context menu items to commands - v2 (#11968)",
+      "license_file": {
+        "url": "https://github.com/Eugeny/tabby/blob/master/LICENSE",
+        "blob_sha": "aa115eddce57989dc2761d9bcfc89ea297a00332",
+        "first_line": "The MIT License (MIT)"
+      },
+      "latest_release": {
+        "tag": "v1.0.238",
+        "published_at": "2026-10-07T06:43:54Z",
+        "prerelease": false,
+        "url": "https://github.com/Eugeny/tabby/releases/tag/v1.0.238",
+        "mac_assets": [
+          {
+            "name": "tabby-1.0.238-macos-arm64.dmg",
+            "size": 162632008,
+            "url": "https://github.com/Eugeny/tabby/releases/download/v1.0.238/tabby-1.0.238-macos-arm64.dmg"
+          },
+          {
+            "name": "tabby-1.0.238-macos-arm64.dmg.blockmap",
+            "size": 170950,
+            "url": "https://github.com/Eugeny/tabby/releases/download/v1.0.238/tabby-1.0.238-macos-arm64.dmg.blockmap"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "TermoraDev/termora",
+      "url": "https://github.com/TermoraDev/termora",
+      "description": "Termora is a terminal emulator and SSH client for Windows, macOS and Linux.",
+      "created_at": "2025-01-02T02:41:09Z",
+      "pushed_at": "2026-09-29T07:03:31Z",
+      "archived": false,
+      "default_branch": "2.x",
+      "metadata_license": null,
+      "head_sha": "f0acbb40845c4ab2ddeb588951204ee9a9f727a9",
+      "head_message": "fix: reload SSH host configuration on reconnect (#1610)",
+      "license_file": null,
+      "latest_release": {
+        "tag": "1.0.17",
+        "published_at": "2025-06-17T01:57:28Z",
+        "prerelease": false,
+        "url": "https://github.com/TermoraDev/termora/releases/tag/1.0.17",
+        "mac_assets": [
+          {
+            "name": "termora-1.0.17-osx-aarch64.dmg",
+            "size": 65777082,
+            "url": "https://github.com/TermoraDev/termora/releases/download/1.0.17/termora-1.0.17-osx-aarch64.dmg"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "maestro-37/nimbusterm",
+      "url": "https://github.com/maestro-37/nimbusterm",
+      "description": "Native macOS SSH/SFTP terminal workspace: sessions, tabs, splits, tunnels, keys, monitoring, MobaXterm import",
+      "created_at": "2026-11-22T12:27:58Z",
+      "pushed_at": "2026-12-03T10:50:00Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "bca25005e206c5af52ce95dcd5467cc019a0e9d7",
+      "head_message": "NimbusTerm 1.2.1: make Follow actually work",
+      "license_file": {
+        "url": "https://github.com/maestro-37/nimbusterm/blob/main/LICENSE",
+        "blob_sha": "63b223d55e2493845d97e8ae49635edaa7e604b9",
+        "first_line": "MIT License"
+      },
+      "latest_release": {
+        "tag": "v1.2.1",
+        "published_at": "2026-12-03T10:50:52Z",
+        "prerelease": false,
+        "url": "https://github.com/maestro-37/nimbusterm/releases/tag/v1.2.1",
+        "mac_assets": []
+      }
+    },
+    {
+      "repository": "SteveShi/MacSSH",
+      "url": "https://github.com/SteveShi/MacSSH",
+      "description": "Native macOS SSH client",
+      "created_at": "2026-03-19T20:36:03Z",
+      "pushed_at": "2026-12-25T13:03:12Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "NOASSERTION",
+      "head_sha": "fad82675257a888dfca7656d5f2c09e532c86716",
+      "head_message": "Auto bump dependencies and version to 2.5.4",
+      "license_file": {
+        "url": "https://github.com/SteveShi/MacSSH/blob/main/LICENSE",
+        "blob_sha": "342a1699b34cc5f07c9a966b0af33a7068445021",
+        "first_line": "MIT + NO CLAUDE License (MITNC-1.0)"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "telenc/term.it",
+      "url": "https://github.com/telenc/term.it",
+      "description": null,
+      "created_at": "2026-06-30T21:56:03Z",
+      "pushed_at": "2026-07-10T16:04:47Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "a340728865bda312a179e01865650a557123f129",
+      "head_message": "macOS : vérification automatique des mises à jour au lancement",
+      "license_file": {
+        "url": "https://github.com/telenc/term.it/blob/main/LICENSE",
+        "blob_sha": "05c442a4864b2f6cf107b9d8df7d86276c2443ef",
+        "first_line": "MIT License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "adramelech/MyXterm",
+      "url": "https://github.com/adramelech/MyXterm",
+      "description": "Free, open-source SSH client and connection manager for macOS, Windows and Linux: tabbed SSH, Telnet and serial, SFTP panel and commander, tunnels, X11, RDP and VNC in a tab. Rust + GPUI.",
+      "created_at": "2026-11-27T07:14:18Z",
+      "pushed_at": "2026-12-26T03:50:48Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "Apache-2.0",
+      "head_sha": "4ae030277296fa2d3ed02090131745000357dce0",
+      "head_message": "Merge pull request #484 from adramelech/feature/0.1.6-batch-2",
+      "license_file": {
+        "url": "https://github.com/adramelech/MyXterm/blob/main/LICENSE",
+        "blob_sha": "57bc88a15a0ee8266c259b2667e64608d3f7e292",
+        "first_line": "                                 Apache License"
+      },
+      "latest_release": {
+        "tag": "v0.1.5",
+        "published_at": "2026-12-20T18:18:40Z",
+        "prerelease": false,
+        "url": "https://github.com/adramelech/MyXterm/releases/tag/v0.1.5",
+        "mac_assets": [
+          {
+            "name": "myxterm-macos-arm64-v0.1.5.dmg",
+            "size": 26235515,
+            "url": "https://github.com/adramelech/MyXterm/releases/download/v0.1.5/myxterm-macos-arm64-v0.1.5.dmg"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "alesloa/FluXterm",
+      "url": "https://github.com/alesloa/FluXterm",
+      "description": "Cross-platform SSH and terminal client for macOS, Linux, and Windows. An open-source recreation of MobaXterm, built with Tauri and Rust.",
+      "created_at": "2026-06-29T11:41:19Z",
+      "pushed_at": "2026-06-30T08:29:51Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "73643992ad1c4bc7ed4bba73420c956530c6c241",
+      "head_message": "initial commit",
+      "license_file": {
+        "url": "https://github.com/alesloa/FluXterm/blob/main/LICENSE",
+        "blob_sha": "92fc2933b89a3febcf2bb2822bc1a2ae687bb278",
+        "first_line": "MIT License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "teotll/Retoom",
+      "url": "https://github.com/teotll/Retoom",
+      "description": "Free, open-source SSH terminal, SFTP file manager & S3 browser for macOS, Windows & Linux. Alternative to Termius.",
+      "created_at": "2026-05-20T08:23:44Z",
+      "pushed_at": "2026-05-21T12:50:27Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "47f7d58eedf630446639e37b361b513d7a89c1cc",
+      "head_message": "Disable in-app updater for now",
+      "license_file": {
+        "url": "https://github.com/teotll/Retoom/blob/main/LICENSE",
+        "blob_sha": "91956515544cb60b5fb7f05ce76c543a694384b4",
+        "first_line": "MIT License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "marciopaiva/runic-ssh",
+      "url": "https://github.com/marciopaiva/runic-ssh",
+      "description": "A modern, fast, and secure cross-platform SSH/SFTP client built with Rust and Tauri.",
+      "created_at": "2026-08-22T02:16:25Z",
+      "pushed_at": "2026-12-24T19:04:25Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "bf136f31e0eac9d96d936b90c5f9f0a676d8e726",
+      "head_message": "fix: update Tauri to 2.13.1 for a tao advisory (#556)",
+      "license_file": {
+        "url": "https://github.com/marciopaiva/runic-ssh/blob/main/LICENSE",
+        "blob_sha": "332d6d095ce361dadddac3be875f56ac1d187bc0",
+        "first_line": "MIT License"
+      },
+      "latest_release": {
+        "tag": "v1.0.2",
+        "published_at": "2026-12-22T00:53:20Z",
+        "prerelease": false,
+        "url": "https://github.com/marciopaiva/runic-ssh/releases/tag/v1.0.2",
+        "mac_assets": [
+          {
+            "name": "Runic-SSH_1.0.2_aarch64.dmg",
+            "size": 5327071,
+            "url": "https://github.com/marciopaiva/runic-ssh/releases/download/v1.0.2/Runic-SSH_1.0.2_aarch64.dmg"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "an0nn30/conch",
+      "url": "https://github.com/an0nn30/conch",
+      "description": "A fast, cross-platform terminal emulator and SSH manager with a Lua plugin system. Built in Rust. Runs on macOS, Windows, and Linux.",
+      "created_at": "2026-03-05T17:29:31Z",
+      "pushed_at": "2026-09-08T15:05:36Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "Apache-2.0",
+      "head_sha": "813e809d93828a206f108c1edfaf6195add37bf0",
+      "head_message": "Add LSP language features and project mode",
+      "license_file": {
+        "url": "https://github.com/an0nn30/conch/blob/main/LICENSE",
+        "blob_sha": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "first_line": "                                 Apache License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "Fengoffer/Stacio",
+      "url": "https://github.com/Fengoffer/Stacio",
+      "description": "Stacio macOS app and Rust core",
+      "created_at": "2026-07-14T14:16:48Z",
+      "pushed_at": "2026-12-17T07:59:18Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "NOASSERTION",
+      "head_sha": "8f6831d387c65b05812f5f06573575be961ae5f8",
+      "head_message": "release: sync snapshot from codex/local-source-integration-20261016",
+      "license_file": {
+        "url": "https://github.com/Fengoffer/Stacio/blob/main/LICENSE",
+        "blob_sha": "3e5475ad8e1db97b8bc26ff879dbfce70f4698c5",
+        "first_line": "Stacio Source Available Non-Commercial License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "kingToolbox/WindTerm",
+      "url": "https://github.com/kingToolbox/WindTerm",
+      "description": "A professional cross-platform SSH/Sftp/Shell/Telnet/Tmux/Serial terminal.",
+      "created_at": "2019-10-09T19:56:09Z",
+      "pushed_at": "2025-03-11T19:12:09Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": null,
+      "head_sha": "a8336c1d1e3dd1a981500dae8ef9eb42066de95f",
+      "head_message": "Update README.md",
+      "license_file": null,
+      "latest_release": null
+    },
+    {
+      "repository": "mehaskari/Termalith",
+      "url": "https://github.com/mehaskari/Termalith",
+      "description": "Free, open-source remote administration app for macOS, Windows and Linux: SSH, Mosh, SFTP/FTP/FTPS, RDP and VNC, tunnels, serial, Telnet and network tools in one window (Tauri, Rust, React).",
+      "created_at": "2026-11-01T15:19:19Z",
+      "pushed_at": "2026-12-24T11:49:23Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "43c629a726df285d16d00226d673436e685a76f5",
+      "head_message": "Merge pull request #182 from mehaskari/website-1.0",
+      "license_file": {
+        "url": "https://github.com/mehaskari/Termalith/blob/main/LICENSE",
+        "blob_sha": "352b5e57bcaa36c234b7574f997c906e323967fb",
+        "first_line": "MIT License"
+      },
+      "latest_release": {
+        "tag": "v1.0.0",
+        "published_at": "2026-12-24T11:34:49Z",
+        "prerelease": false,
+        "url": "https://github.com/mehaskari/Termalith/releases/tag/v1.0.0",
+        "mac_assets": [
+          {
+            "name": "Termalith_1.0.0_aarch64.dmg",
+            "size": 16095188,
+            "url": "https://github.com/mehaskari/Termalith/releases/download/v1.0.0/Termalith_1.0.0_aarch64.dmg"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "ZerosAndOnesLLC/ezTerm",
+      "url": "https://github.com/ZerosAndOnesLLC/ezTerm",
+      "description": "Free, open-source SSH client — Session manager, encrypted vault, SFTP, WSL tabs, X11 forwarding. Rust + Tauri.",
+      "created_at": "2026-04-18T19:22:35Z",
+      "pushed_at": "2026-12-23T14:47:17Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "GPL-3.0",
+      "head_sha": "6f70106622df4a85adf61ffe713912dbbc0af261",
+      "head_message": "Merge pull request #208 from ZerosAndOnesLLC/ci/discord-release",
+      "license_file": {
+        "url": "https://github.com/ZerosAndOnesLLC/ezTerm/blob/main/LICENSE",
+        "blob_sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7",
+        "first_line": "                    GNU GENERAL PUBLIC LICENSE"
+      },
+      "latest_release": {
+        "tag": "v1.17.1",
+        "published_at": "2026-12-02T02:09:36Z",
+        "prerelease": false,
+        "url": "https://github.com/ZerosAndOnesLLC/ezTerm/releases/tag/v1.17.1",
+        "mac_assets": []
+      }
+    },
+    {
+      "repository": "binaricat/Netcatty",
+      "url": "https://github.com/binaricat/Netcatty",
+      "description": "SSH workspace, SFTP, and terminals in one",
+      "created_at": "2025-12-06T19:22:10Z",
+      "pushed_at": "2026-12-26T03:52:05Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "GPL-3.0",
+      "head_sha": "db75f253eaa9465a7544e462ba41a34ef5f28e39",
+      "head_message": "Merge pull request #4955 from binaricat/fix/3570-superseded-resume",
+      "license_file": {
+        "url": "https://github.com/binaricat/Netcatty/blob/main/LICENSE",
+        "blob_sha": "2d29b6a998c6db6131c7f67fd48d099d5d59c400",
+        "first_line": "                    GNU GENERAL PUBLIC LICENSE"
+      },
+      "latest_release": {
+        "tag": "v1.2.4",
+        "published_at": "2026-12-20T13:48:25Z",
+        "prerelease": false,
+        "url": "https://github.com/binaricat/Netcatty/releases/tag/v1.2.4",
+        "mac_assets": [
+          {
+            "name": "Netcatty-1.2.4-mac-arm64.dmg",
+            "size": 159786732,
+            "url": "https://github.com/binaricat/Netcatty/releases/download/v1.2.4/Netcatty-1.2.4-mac-arm64.dmg"
+          },
+          {
+            "name": "Netcatty-1.2.4-mac-arm64.dmg.blockmap",
+            "size": 168611,
+            "url": "https://github.com/binaricat/Netcatty/releases/download/v1.2.4/Netcatty-1.2.4-mac-arm64.dmg.blockmap"
+          }
+        ]
+      }
+    },
+    {
+      "repository": "Eugeny/russh",
+      "url": "https://github.com/Eugeny/russh",
+      "description": "Rust SSH client & server library",
+      "created_at": "2022-02-07T22:04:56Z",
+      "pushed_at": "2026-12-22T23:14:00Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "Apache-2.0",
+      "head_sha": "44cdd087752f990b02e32ed6558c39050d3bc715",
+      "head_message": "v0.67.1",
+      "license_file": {
+        "url": "https://github.com/Eugeny/russh/blob/44cdd087752f990b02e32ed6558c39050d3bc715/LICENSE.txt",
+        "blob_sha": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "first_line": "                                 Apache License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "AspectUnk/russh-sftp",
+      "url": "https://github.com/AspectUnk/russh-sftp",
+      "description": "SFTP subsystem supported server and client for Russh",
+      "created_at": "2022-12-09T11:20:58Z",
+      "pushed_at": "2026-12-08T21:52:18Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "Apache-2.0",
+      "head_sha": "dc679c048fdd527def370fc5269af6f357c685c3",
+      "head_message": "bump to 4.0.0",
+      "license_file": {
+        "url": "https://github.com/AspectUnk/russh-sftp/blob/master/LICENSE",
+        "blob_sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+        "first_line": "                                 Apache License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "xtermjs/xterm.js",
+      "url": "https://github.com/xtermjs/xterm.js",
+      "description": "A terminal for the web",
+      "created_at": "2014-03-24T16:04:04Z",
+      "pushed_at": "2026-12-07T20:45:06Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "MIT",
+      "head_sha": "196f7bca6f8c60137c8ee7dbfdbb7859c5b2fe7b",
+      "head_message": "Fix terminals that share an atlas staying blank after a GPU restart (#6352)",
+      "license_file": {
+        "url": "https://github.com/xtermjs/xterm.js/blob/master/LICENSE",
+        "blob_sha": "4472336c9f3dee53c82f951cff3d9ddbadc65614",
+        "first_line": "Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "migueldeicaza/SwiftTerm",
+      "url": "https://github.com/migueldeicaza/SwiftTerm",
+      "description": "Xterm/VT100 Terminal emulator library in Swift with AppKit, UIKit, WebAssembly, Web, headless frontends.",
+      "created_at": "2019-03-27T02:52:33Z",
+      "pushed_at": "2026-12-24T20:49:13Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "MIT",
+      "head_sha": "8350003206be3cb48506ded21ca0d6af8dacf97d",
+      "head_message": "Merge pull request #840 from RyuX51/fix-resize-short-row",
+      "license_file": {
+        "url": "https://github.com/migueldeicaza/SwiftTerm/blob/main/LICENSE",
+        "blob_sha": "c4f72a26c8842044fbf58001b7434807d0033187",
+        "first_line": "Copyright (c) 2019-2026 Miguel de Icaza (https://github.com/migueldeicaza)"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "openssh/openssh-portable",
+      "url": "https://github.com/openssh/openssh-portable",
+      "description": "Portable OpenSSH",
+      "created_at": "2014-01-17T05:53:25Z",
+      "pushed_at": "2026-12-26T02:47:04Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "NOASSERTION",
+      "head_sha": "190480c809818222f7d79a7a5289d42414012dbf",
+      "head_message": "upstream: missing include for !openssl case; from Ievgen Bondarenko via",
+      "license_file": {
+        "url": "https://github.com/openssh/openssh-portable/blob/master/LICENCE",
+        "blob_sha": "aeb3017e76c6ca6a53337dfb4af2f434e1628568",
+        "first_line": "This file is part of the OpenSSH software."
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "XQuartz/xorg-server",
+      "url": "https://github.com/XQuartz/xorg-server",
+      "description": "XQuartz development branches of https://gitlab.freedesktop.org/xorg/xserver",
+      "created_at": "2015-10-16T09:29:57Z",
+      "pushed_at": "2026-12-24T20:21:03Z",
+      "archived": false,
+      "default_branch": "master",
+      "metadata_license": "NOASSERTION",
+      "head_sha": "0ea9b595891f2f31915538192961f3404d9ca699",
+      "head_message": "darwin: Implement DetermineClientCmd for macOS",
+      "license_file": null,
+      "latest_release": null
+    },
+    {
+      "repository": "tauri-apps/tauri",
+      "url": "https://github.com/tauri-apps/tauri",
+      "description": "Build smaller, faster, and more secure desktop and mobile applications with a web frontend.",
+      "created_at": "2019-07-13T09:09:37Z",
+      "pushed_at": "2026-12-25T11:11:05Z",
+      "archived": false,
+      "default_branch": "dev",
+      "metadata_license": "Apache-2.0",
+      "head_sha": "3da58562fd5bf671610d2d71d169665b44710498",
+      "head_message": "fix(cli): return an error instead of panicking when the app has no version (#16883)",
+      "license_file": {
+        "url": "https://github.com/tauri-apps/tauri/blob/3da58562fd5bf671610d2d71d169665b44710498/LICENSE-APACHE-2.0",
+        "blob_sha": "f433b1a53f5b830a205fd2df78e2b34974656c7b",
+        "first_line": "                                 Apache License"
+      },
+      "latest_release": null
+    },
+    {
+      "repository": "wezterm/wezterm",
+      "url": "https://github.com/wezterm/wezterm",
+      "description": "A GPU-accelerated cross-platform terminal emulator and multiplexer written by @wez and implemented in Rust",
+      "created_at": "2018-02-07T05:35:46Z",
+      "pushed_at": "2026-12-23T23:45:39Z",
+      "archived": false,
+      "default_branch": "main",
+      "metadata_license": "NOASSERTION",
+      "head_sha": "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050",
+      "head_message": "term: Emit progress cleared alert on full terminal reset",
+      "license_file": {
+        "url": "https://github.com/wezterm/wezterm/blob/main/LICENSE.md",
+        "blob_sha": "cf22ae0b4062eb94de58d05012bd8ef3ebfc8f15",
+        "first_line": "MIT License"
+      },
+      "latest_release": null
+    }
+  ],
+  "community_evidence": [
+    {
+      "repo": "Eugeny/tabby",
+      "url": "https://github.com/Eugeny/tabby/pull/11720",
+      "title": "fix(terminal): every closed tab leaks its terminal (WebGL cursor blink timer never disposed)",
+      "state": "closed",
+      "updated_at": "2026-10-06T20:06:16Z",
+      "closed_at": "2026-10-06T20:06:16Z",
+      "comments": 0
+    },
+    {
+      "repo": "electerm/electerm",
+      "url": "https://github.com/electerm/electerm/pull/5061",
+      "title": "Group bookmark sidebar actions in a three-dot menu",
+      "state": "closed",
+      "updated_at": "2026-12-20T21:47:38Z",
+      "closed_at": "2026-12-20T21:47:38Z",
+      "comments": 0
+    },
+    {
+      "repo": "adramelech/MyXterm",
+      "url": "https://github.com/adramelech/MyXterm/issues/335",
+      "title": "Port forwarding inside the SSH session, like Ásbrú/PuTTY (and tunnels with password sign-in)",
+      "state": "closed",
+      "updated_at": "2026-12-20T18:48:44Z",
+      "closed_at": "2026-12-20T18:48:44Z",
+      "comments": 6
+    },
+    {
+      "repo": "XQuartz/XQuartz",
+      "url": "https://github.com/XQuartz/XQuartz/issues/515",
+      "title": "XEmacs 21.4.22 cannot connect to XQuartz 2.8.6, works with 2.8.5",
+      "state": "closed",
+      "updated_at": "2026-11-28T04:22:41Z",
+      "closed_at": "2026-11-28T04:22:41Z",
+      "comments": 4
+    }
+  ],
+  "termora_recent_releases": [
+    {
+      "tag": "2.0.0-beta.16",
+      "published_at": "2026-03-24T02:38:39Z",
+      "prerelease": true
+    },
+    {
+      "tag": "2.0.0-beta.15",
+      "published_at": "2025-11-03T02:19:21Z",
+      "prerelease": true
+    },
+    {
+      "tag": "2.0.0-beta.14",
+      "published_at": "2025-09-15T09:38:14Z",
+      "prerelease": true
+    },
+    {
+      "tag": "2.0.0-beta.13",
+      "published_at": "2025-08-17T04:00:32Z",
+      "prerelease": true
+    },
+    {
+      "tag": "2.0.0-beta.12",
+      "published_at": "2025-08-12T02:30:56Z",
+      "prerelease": true
+    }
+  ],
+  "external_sources": [
+    {
+      "url": "https://www.xquartz.org/",
+      "observed": "2.8.7 released 2026-12-07; external X server; multiple component licenses"
+    }
+  ]
+}

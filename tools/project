@@ -94,6 +94,28 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def capture_source_snapshot(run_dir: Path) -> Path:
+    """Bind dirty-worktree runs to exact source bytes without copying source contents."""
+    rc, out, err = run_cmd([
+        "git", "-C", str(REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"
+    ])
+    if rc != 0:
+        raise RuntimeError(f"Cannot capture source provenance: {sanitize_text(err)}")
+    files = {
+        name: sha256_file(REPO_ROOT / name)
+        for name in sorted(set(out.split("\0")))
+        if name and (REPO_ROOT / name).is_file()
+    }
+    snapshot = {
+        "source_commit": git_full_sha(),
+        "worktree_dirty": git_worktree_dirty(),
+        "files_sha256": files,
+    }
+    path = run_dir / "source-snapshot.json"
+    path.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
 def detect_environment(build_profile: str) -> dict[str, Any]:
     rc_sw, sw_out, _ = run_cmd(["sw_vers", "-productVersion"])
     os_ver = f"macOS {sw_out}" if rc_sw == 0 and sw_out else platform.platform()
@@ -181,6 +203,27 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     checks["cargo"] = check_bin("cargo", ["cargo", "--version"])
     checks["xcodebuild"] = check_bin("xcodebuild", ["xcodebuild", "-version"])
 
+    # M0-0 F02: installed isolation tools only; no daemon or VM starts.
+    for name, args in {
+        "docker": ["docker", "--version"], "podman": ["podman", "--version"],
+        "colima": ["colima", "version"], "limactl": ["limactl", "--version"],
+    }.items():
+        checks[name] = check_bin(name, args)
+
+    def safe_exists(p: Path) -> bool:
+        try:
+            return p.exists()
+        except OSError:
+            return False
+
+    checks["local_container_sockets"] = {
+        "present": [str(p) for p in [Path("/var/run/docker.sock"),
+            Path.home() / ".docker/run/docker.sock",
+            Path.home() / ".orbstack/run/docker.sock",
+            Path.home() / ".colima/default/docker.sock"] if safe_exists(p)],
+        "note": "Presence only; daemon readiness and isolation are unverified.",
+    }
+
     xq_paths = [Path(p) for p in versions["required_tools"]["xquartz"]["paths"]]
     xq_found = next((str(p) for p in xq_paths if p.exists()), None)
     checks["xquartz"] = {"status": "OK" if xq_found else "MISSING", "path": xq_found}
@@ -242,6 +285,7 @@ def cmd_test(args: argparse.Namespace) -> int:
 
     if args.suite == "unit":
         run_dir = create_run_dir("unit")
+        source_snapshot = capture_source_snapshot(run_dir)
         manifest = M0A_DIR / "src-tauri" / "Cargo.toml"
 
         # Ensure frontend dist exists before Rust custom-protocol build/test (P1-10)
@@ -270,8 +314,9 @@ def cmd_test(args: argparse.Namespace) -> int:
             metrics={
                 "frontend_build_exit_code": rc_build,
                 "rust_release_test_exit_code": rc_rust,
+                "source_snapshot_sha256": sha256_file(source_snapshot),
             },
-            artifacts=[str(log_path.relative_to(REPO_ROOT))],
+            artifacts=[str(log_path.relative_to(REPO_ROOT)), str(source_snapshot.relative_to(REPO_ROOT))],
         )
         ev_path = run_dir / "evidence.json"
         ev_path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
@@ -292,6 +337,7 @@ def cmd_test(args: argparse.Namespace) -> int:
 def cmd_build(args: argparse.Namespace) -> int:
     if args.profile == "release":
         run_dir = create_run_dir("build-release")
+        source_snapshot = capture_source_snapshot(run_dir)
         env = os.environ.copy()
         cargo_dir = str(Path.home() / ".cargo" / "bin")
         env["PATH"] = f"{cargo_dir}:{env.get('PATH', '')}"
@@ -308,7 +354,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         bin_path = app_bundle / "Contents" / "MacOS" / "harborterm-m0-a"
         plist_path = app_bundle / "Contents" / "Info.plist"
 
-        d1_checks: dict[str, Any] = {"build_exit_code": rc}
+        d1_checks: dict[str, Any] = {
+            "build_exit_code": rc,
+            "source_snapshot_sha256": sha256_file(source_snapshot),
+        }
         d1_ok = False
         if rc == 0 and bin_path.exists() and plist_path.exists():
             # Seal full .app bundle with ad-hoc signature for D1 local verification
@@ -346,7 +395,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             attempts=1,
             build_profile="release",
             metrics=d1_checks,
-            artifacts=[str(log_path.relative_to(REPO_ROOT))],
+            artifacts=[str(log_path.relative_to(REPO_ROOT)), str(source_snapshot.relative_to(REPO_ROOT))],
         )
         (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(rec, indent=2))
@@ -498,7 +547,14 @@ def main() -> int:
     p_ev = sub.add_parser("evidence", help="Manage verification evidence")
     p_ev.add_argument("action", choices=["collect"])
 
+    p_research = sub.add_parser("research", help="M0 isolated open-source feasibility experiment")
+    p_research.add_argument("action", choices=["fetch", "build", "test", "environment"])
+    p_research.add_argument("candidate", choices=["nimbusterm", "runic-ssh", "termalith"])
+
     args = parser.parse_args()
+    if args.command == "research":
+        import runpy
+        return runpy.run_path(str(REPO_ROOT / "tools" / "research.py"))["run"](args, globals())
     if args.command == "doctor":
         return cmd_doctor(args)
     if args.command == "bootstrap":

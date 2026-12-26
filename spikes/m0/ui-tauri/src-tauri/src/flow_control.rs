@@ -172,10 +172,13 @@ impl FlowControlState {
 
     /// Release an entire reservation on read error / EOF / close.
     pub fn release_reserved(&mut self, reserved: usize) {
+        // on_close() may already have returned this reader's reservation.
+        // Only release bytes still owned by this stream, never another pane's.
+        let reserved = reserved.min(self.reserved_bytes);
         if reserved == 0 {
             return;
         }
-        self.reserved_bytes = self.reserved_bytes.saturating_sub(reserved);
+        self.reserved_bytes -= reserved;
         let _ = self
             .global_in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |curr| {
@@ -186,7 +189,9 @@ impl FlowControlState {
     /// Apply cumulative byte-offset ACK.
     /// Rejects stale epoch/generation, out-of-order/duplicate ACKs, AND ACKs exceeding sent_offset.
     pub fn on_ack(&mut self, epoch: u64, stream_generation: u64, consumed_offset: u64) -> bool {
-        if epoch != self.epoch || stream_generation != self.stream_generation {
+        // Closing discarded and released the outstanding output. A late ACK
+        // cannot acknowledge it or release its quota a second time.
+        if self.closed || epoch != self.epoch || stream_generation != self.stream_generation {
             self.stale_acks_ignored += 1;
             return false;
         }
@@ -311,4 +316,51 @@ mod tests {
         assert_eq!(fc.discarded_bytes, 256 * 1024);
         assert_eq!(global.load(Ordering::Acquire), 0);
     }
+
+    // M0-A UI04/UI06: closing a stream while read() is pending must release
+    // its reservation exactly once, even when the reader unwinds later.
+    #[test]
+    fn closed_reader_release_preserves_other_pane_budget() {
+        let global = Arc::new(AtomicUsize::new(0));
+        let mut closing = FlowControlState::new(1, 1, global.clone());
+        let mut active = FlowControlState::new(1, 1, global.clone());
+        let pending = closing.try_reserve_budget(CHUNK_SIZE);
+        let live = active.try_reserve_budget(CHUNK_SIZE);
+        active.commit_reserved(live, live);
+        assert_eq!(global.load(Ordering::Acquire), pending + live);
+
+        closing.on_close();
+        assert_eq!(global.load(Ordering::Acquire), live);
+        closing.release_reserved(pending);
+        closing.on_close();
+        assert_eq!(global.load(Ordering::Acquire), live);
+        assert_eq!(active.unacked_bytes(), live as u64);
+        assert_eq!(closing.reserved_bytes, 0);
+        active.on_close();
+        assert_eq!(global.load(Ordering::Acquire), 0);
+    }
+
+    // M0-A UI04/UI06: a parser callback can arrive after close discarded the
+    // outstanding output. It must neither consume another pane's quota nor
+    // change discarded output into acknowledged output.
+    #[test]
+    fn late_ack_after_close_preserves_other_pane_budget() {
+        let global = Arc::new(AtomicUsize::new(0));
+        let mut closing = FlowControlState::new(1, 1, global.clone());
+        let mut active = FlowControlState::new(1, 1, global.clone());
+        let sent = closing.try_reserve_budget(CHUNK_SIZE);
+        closing.commit_reserved(sent, sent);
+        let live = active.try_reserve_budget(CHUNK_SIZE);
+        active.commit_reserved(live, live);
+
+        closing.on_close();
+        assert!(!closing.on_ack(1, 1, sent as u64));
+        assert_eq!(global.load(Ordering::Acquire), live);
+        assert_eq!(closing.ack_committed_offset, 0);
+        assert_eq!(closing.discarded_bytes, sent as u64);
+        assert_eq!(closing.unacked_bytes(), 0);
+        assert!(active.on_ack(1, 1, live as u64));
+        assert_eq!(global.load(Ordering::Acquire), 0);
+    }
+
 }
