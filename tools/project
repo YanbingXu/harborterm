@@ -31,6 +31,7 @@ RUNS_DIR = ARTIFACTS_DIR / "runs"
 VERSIONS_FILE = REPO_ROOT / "tools" / "versions.json"
 SSHD_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "sshd" / "fixture.py"
 M0A_DIR = REPO_ROOT / "spikes" / "m0" / "ui-tauri"
+DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
 CONTRACT_REVISION = "v3.0"
 
 SECRET_PATTERNS = [
@@ -286,15 +287,16 @@ def cmd_test(args: argparse.Namespace) -> int:
     if args.suite == "unit":
         run_dir = create_run_dir("unit")
         source_snapshot = capture_source_snapshot(run_dir)
-        manifest = M0A_DIR / "src-tauri" / "Cargo.toml"
+        env = os.environ.copy()
+        env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
 
-        # Ensure frontend dist exists before Rust custom-protocol build/test (P1-10)
-        rc_build, out_build, err_build = run_cmd(["pnpm", "--dir", str(M0A_DIR), "build"], timeout=60.0)
+        rc_build, out_build, err_build = run_cmd(["pnpm", "--dir", str(DESKTOP_DIR), "build"], timeout=60.0, env=env)
         rc_rust, out_rust, err_rust = (1, "", "skipped due to frontend build failure")
         if rc_build == 0:
             rc_rust, out_rust, err_rust = run_cmd(
-                [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(manifest), "--", "--nocapture"],
-                timeout=120.0,
+                [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(REPO_ROOT / "Cargo.toml"), "-p", "harborterm-core", "--", "--nocapture"],
+                timeout=180.0,
+                env=env,
             )
 
         ok = rc_build == 0 and rc_rust == 0
@@ -302,12 +304,12 @@ def cmd_test(args: argparse.Namespace) -> int:
         log_path.write_text(
             sanitize_text(
                 f"=== FRONTEND BUILD & TYPECHECK ===\n{out_build}\n{err_build}\n"
-                f"=== RUST RELEASE TESTS ===\n{out_rust}\n{err_rust}\n"
+                f"=== RUST CORE RELEASE TESTS ===\n{out_rust}\n{err_rust}\n"
             ),
             encoding="utf-8",
         )
         rec = make_evidence(
-            test_id="M0-A-UNIT",
+            test_id="M1-CORE-UNIT",
             result="PASS" if ok else "FAIL",
             attempts=1,
             build_profile="release",
@@ -343,15 +345,15 @@ def cmd_build(args: argparse.Namespace) -> int:
         env["PATH"] = f"{cargo_dir}:{env.get('PATH', '')}"
 
         rc, out, err = run_cmd(
-            ["pnpm", "--dir", str(M0A_DIR), "tauri", "build", "--bundles", "app", "--", "--offline"],
-            timeout=180.0,
+            ["pnpm", "--dir", str(DESKTOP_DIR), "tauri", "build", "--bundles", "app", "--", "--offline"],
+            timeout=300.0,
             env=env,
         )
         log_path = run_dir / "build-release.log"
         log_path.write_text(sanitize_text(f"{out}\n{err}\n"), encoding="utf-8")
 
-        app_bundle = M0A_DIR / "src-tauri" / "target" / "release" / "bundle" / "macos" / "HarborTerm M0-A.app"
-        bin_path = app_bundle / "Contents" / "MacOS" / "harborterm-m0-a"
+        app_bundle = REPO_ROOT / "target" / "release" / "bundle" / "macos" / "HarborTerm.app"
+        bin_path = app_bundle / "Contents" / "MacOS" / "harborterm-desktop"
         plist_path = app_bundle / "Contents" / "Info.plist"
 
         d1_checks: dict[str, Any] = {

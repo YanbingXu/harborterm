@@ -1,0 +1,24 @@
+[package]
+name = "harborterm-core"
+description = "HarborTerm authoritative Rust application core (independent of Tauri/GUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+protocol-ssh = { path = "../protocol-ssh" }
+portable-pty.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+sha2 = "0.11"
+tempfile = "3.27"
+
+[lints]
+workspace = true

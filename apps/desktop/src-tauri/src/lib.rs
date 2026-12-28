@@ -1,0 +1,497 @@
+use harborterm_core::flow_control::FlowMetrics;
+use harborterm_core::protocol_ssh::Auth;
+use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
+use harborterm_core::ssh_manager::{
+    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, ProgressSink, SshManager,
+    SshPaneConnected,
+};
+use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{Emitter, Manager, RunEvent, State, WebviewWindow};
+
+struct AppState {
+    profiles: Arc<ProfileStore>,
+    pty: Arc<PtyManager>,
+    ssh: Arc<SshManager>,
+}
+
+#[derive(Debug, Serialize)]
+struct SftpListResponse {
+    canonical_dir: String,
+    entries: Vec<HarborRemoteEntry>,
+}
+
+fn verify_main_window(window: &WebviewWindow) -> Result<&str, String> {
+    let label = window.label();
+    if label != "main" {
+        return Err(format!("unauthorized window label: {label}"));
+    }
+    Ok(label)
+}
+
+// --- SQLite Profile Commands ---
+
+#[tauri::command]
+fn list_profiles(window: WebviewWindow, state: State<'_, AppState>) -> Result<Vec<SshProfile>, String> {
+    let _ = verify_main_window(&window)?;
+    state.profiles.list_profiles().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_profile(
+    window: WebviewWindow,
+    profile: SshProfile,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    state.profiles.upsert_profile(&profile).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_profile(
+    window: WebviewWindow,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let _ = verify_main_window(&window)?;
+    state.profiles.delete_profile(&id).map_err(|e| e.to_string())
+}
+
+// --- Local PTY Commands ---
+
+#[tauri::command]
+fn create_local_pane(
+    window: WebviewWindow,
+    rows: u16,
+    cols: u16,
+    state: State<'_, AppState>,
+) -> Result<CreatedPane, String> {
+    let label = verify_main_window(&window)?;
+    state.pty.create_pane(label, rows, cols, None, &[])
+}
+
+#[tauri::command]
+fn start_local_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    on_frame: Channel<InvokeResponseBody>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    let sink: FrameSink = Arc::new(move |frame: Vec<u8>| {
+        on_frame
+            .send(InvokeResponseBody::Raw(frame))
+            .map_err(|e| format!("channel send failed: {e}"))
+    });
+    state
+        .pty
+        .start_pane(label, pane_id, epoch, stream_generation, sink)
+}
+
+#[tauri::command]
+fn write_local_input(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    data: Vec<u8>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state
+        .pty
+        .write_input(label, pane_id, epoch, stream_generation, &data)
+}
+
+#[tauri::command]
+fn resize_local_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    rows: u16,
+    cols: u16,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state
+        .pty
+        .resize(label, pane_id, epoch, stream_generation, rows, cols)
+}
+
+#[tauri::command]
+fn ack_local_bytes(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    consumed_offset: u64,
+    state: State<'_, AppState>,
+) -> Result<FlowMetrics, String> {
+    let label = verify_main_window(&window)?;
+    state
+        .pty
+        .ack_bytes(label, pane_id, epoch, stream_generation, consumed_offset)
+}
+
+#[tauri::command]
+fn close_local_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state.pty.close_pane(Some(label), pane_id);
+    Ok(())
+}
+
+// --- SSH + Same-Transport SFTP Commands ---
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn connect_ssh_pane(
+    window: WebviewWindow,
+    host: String,
+    port: u16,
+    username: String,
+    auth_method: AuthMethodKind,
+    secret: Option<String>,
+    key_path: Option<String>,
+    rows: u16,
+    cols: u16,
+    on_frame: Channel<InvokeResponseBody>,
+    state: State<'_, AppState>,
+) -> Result<SshPaneConnected, String> {
+    let label = verify_main_window(&window)?.to_string();
+
+    let auth = match auth_method {
+        AuthMethodKind::Password => Auth::Password(secret.unwrap_or_default().into()),
+        AuthMethodKind::KeyFile => {
+            let p = key_path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "key_path is required for key_file auth".to_string())?;
+            Auth::KeyFile {
+                path: PathBuf::from(p),
+                passphrase: secret.filter(|s| !s.is_empty()).map(Into::into),
+            }
+        }
+        AuthMethodKind::Agent => {
+            let sock = std::env::var("SSH_AUTH_SOCK")
+                .map_err(|_| "SSH_AUTH_SOCK is not set for SSH Agent authentication".to_string())?;
+            Auth::Agent {
+                socket: PathBuf::from(sock),
+            }
+        }
+    };
+
+    let win_for_prompt = window.clone();
+    let prompt_sink: HostKeyPromptSink = Arc::new(move |prompt| {
+        let _ = win_for_prompt.emit("harborterm://host-key-prompt", prompt);
+    });
+    let frame_sink: FrameSink = Arc::new(move |frame: Vec<u8>| {
+        on_frame
+            .send(InvokeResponseBody::Raw(frame))
+            .map_err(|e| format!("ssh channel send failed: {e}"))
+    });
+
+    state
+        .ssh
+        .connect_pane(
+            &label,
+            host,
+            port,
+            username,
+            auth,
+            rows,
+            cols,
+            prompt_sink,
+            frame_sink,
+        )
+        .await
+}
+
+#[tauri::command]
+fn answer_host_key(
+    window: WebviewWindow,
+    challenge_id: u64,
+    answer: HostKeyAnswer,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    state.ssh.answer_host_key(challenge_id, answer)
+}
+
+#[tauri::command]
+async fn write_ssh_input(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    data: Vec<u8>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .write_input(&label, pane_id, epoch, stream_generation, &data)
+        .await
+}
+
+#[tauri::command]
+async fn resize_ssh_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    rows: u16,
+    cols: u16,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .resize(&label, pane_id, epoch, stream_generation, rows, cols)
+        .await
+}
+
+#[tauri::command]
+fn ack_ssh_bytes(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    stream_generation: u64,
+    consumed_offset: u64,
+    state: State<'_, AppState>,
+) -> Result<FlowMetrics, String> {
+    let label = verify_main_window(&window)?;
+    state
+        .ssh
+        .ack_bytes(label, pane_id, epoch, stream_generation, consumed_offset)
+}
+
+#[tauri::command]
+async fn close_ssh_pane(
+    window: WebviewWindow,
+    pane_id: u32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state.ssh.close_pane(Some(&label), pane_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sftp_list(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    remote_dir: String,
+    state: State<'_, AppState>,
+) -> Result<SftpListResponse, String> {
+    let label = verify_main_window(&window)?.to_string();
+    let (canonical_dir, entries) = state
+        .ssh
+        .sftp_list(&label, pane_id, epoch, &remote_dir)
+        .await?;
+    Ok(SftpListResponse {
+        canonical_dir,
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn sftp_upload(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    local_path: String,
+    remote_dir: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let label = verify_main_window(&window)?.to_string();
+    let win_c = window.clone();
+    let progress_sink: ProgressSink = Arc::new(move |ev| {
+        let _ = win_c.emit("harborterm://transfer-progress", ev);
+    });
+    state
+        .ssh
+        .sftp_upload(
+            &label,
+            pane_id,
+            epoch,
+            &PathBuf::from(local_path),
+            &remote_dir,
+            progress_sink,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn sftp_download(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    entry_id: u64,
+    local_path: String,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let label = verify_main_window(&window)?.to_string();
+    let win_c = window.clone();
+    let progress_sink: ProgressSink = Arc::new(move |ev| {
+        let _ = win_c.emit("harborterm://transfer-progress", ev);
+    });
+    state
+        .ssh
+        .sftp_download(
+            &label,
+            pane_id,
+            epoch,
+            entry_id,
+            &PathBuf::from(local_path),
+            progress_sink,
+        )
+        .await
+}
+
+#[tauri::command]
+fn sftp_cancel(
+    window: WebviewWindow,
+    pane_id: u32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state.ssh.cancel_transfers(label, pane_id)
+}
+
+fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let new_tab = MenuItem::with_id(app, "new-tab", "New Local Tab", true, Some("CmdOrCtrl+T"))?;
+    let split_h = MenuItem::with_id(
+        app,
+        "split-horizontal",
+        "Split Horizontally",
+        true,
+        Some("CmdOrCtrl+D"),
+    )?;
+    let split_v = MenuItem::with_id(
+        app,
+        "split-vertical",
+        "Split Vertically",
+        true,
+        Some("CmdOrCtrl+Shift+D"),
+    )?;
+    let close_pane_item =
+        MenuItem::with_id(app, "close-pane", "Close Pane", true, Some("CmdOrCtrl+W"))?;
+
+    let app_menu = Submenu::with_items(
+        app,
+        "HarborTerm",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let shell_menu = Submenu::with_items(
+        app,
+        "Shell",
+        true,
+        &[
+            &new_tab,
+            &PredefinedMenuItem::separator(app)?,
+            &split_h,
+            &split_v,
+            &PredefinedMenuItem::separator(app)?,
+            &close_pane_item,
+        ],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    Menu::with_items(app, &[&app_menu, &shell_menu, &edit_menu])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let data_dir = std::env::var("HARBORTERM_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join("Library/Application Support/HarborTerm"))
+                .unwrap_or_else(|_| PathBuf::from("/tmp/HarborTerm"))
+        });
+
+    let profiles = Arc::new(
+        ProfileStore::open(&data_dir.join("harborterm.sqlite"))
+            .expect("failed to open HarborTerm SQLite profile store"),
+    );
+    let pty = Arc::new(PtyManager::new());
+    let ssh = Arc::new(SshManager::new(data_dir.join("known_hosts")));
+
+    let pty_exit = pty.clone();
+    let ssh_exit = ssh.clone();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState { profiles, pty, ssh })
+        .setup(|app| {
+            let menu = build_native_menu(app.handle())?;
+            app.set_menu(menu)?;
+            app.on_menu_event(|app_handle, event| {
+                let id = event.id().as_ref().to_string();
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.emit("harborterm://menu-action", id);
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_profiles,
+            upsert_profile,
+            delete_profile,
+            create_local_pane,
+            start_local_pane,
+            write_local_input,
+            resize_local_pane,
+            ack_local_bytes,
+            close_local_pane,
+            connect_ssh_pane,
+            answer_host_key,
+            write_ssh_input,
+            resize_ssh_pane,
+            ack_ssh_bytes,
+            close_ssh_pane,
+            sftp_list,
+            sftp_upload,
+            sftp_download,
+            sftp_cancel,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building HarborTerm");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            pty_exit.close_all();
+            tauri::async_runtime::block_on(ssh_exit.close_all());
+        }
+    });
+}
