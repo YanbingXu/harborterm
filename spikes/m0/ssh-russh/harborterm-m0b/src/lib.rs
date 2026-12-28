@@ -144,6 +144,24 @@ impl HarborConnection {
         Ok(ConnectionEpoch(new_epoch))
     }
 
+    /// Single-hop ProxyJump: jump host and target host verify host keys & auth independently.
+    pub async fn connect_via_jump(
+        &self,
+        jump_target: &Target,
+        jump_auth: &Auth,
+        jump_opts: &ConnectOptions,
+        target: &Target,
+        target_auth: &Auth,
+        target_opts: &ConnectOptions,
+    ) -> Result<ConnectionEpoch, HarborError> {
+        let jump_sess = Arc::new(SshSession::connect(jump_target, jump_auth, jump_opts).await?);
+        let sess = SshSession::connect_via(jump_sess, target, target_auth, target_opts).await?;
+        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(sess));
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionState::Ready;
+        Ok(ConnectionEpoch(new_epoch))
+    }
+
     fn verify_epoch(&self, epoch: ConnectionEpoch) -> Result<(), HarborError> {
         let current = self.current_epoch();
         if current != epoch {

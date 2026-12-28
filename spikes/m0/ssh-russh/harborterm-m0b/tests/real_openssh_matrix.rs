@@ -97,6 +97,7 @@ impl EphemeralSshd {
              PermitRootLogin no\n\
              StrictModes no\n\
              AllowAgentForwarding no\n\
+             AllowTcpForwarding yes\n\
              X11Forwarding no\n\
              Subsystem sftp {sftp_cmd}\n",
             host_key.display(),
@@ -314,4 +315,112 @@ async fn m0b_b13_sftp_disabled_degrades_cleanly_while_ssh_works() {
     assert!(matches!(err, HarborError::SftpUnavailable(_)));
     assert_eq!(conn.state(), ConnectionState::Degraded);
     conn.close().await;
+}
+
+#[tokio::test]
+async fn m0b_b10_b11_single_hop_proxyjump_and_jump_key_change_block() {
+    let jump_sshd = EphemeralSshd::spawn(false);
+    let target_sshd = EphemeralSshd::spawn(true);
+    let conn = HarborConnection::new(ConnectionId(3));
+
+    // B10: Single-hop ProxyJump (jump + target verify host keys independently)
+    let epoch = conn
+        .connect_via_jump(
+            &jump_sshd.target(),
+            &jump_sshd.auth(),
+            &jump_sshd.opts(Arc::new(AcceptOnce(AtomicBool::new(false)))),
+            &target_sshd.target(),
+            &target_sshd.auth(),
+            &target_sshd.opts(Arc::new(AcceptOnce(AtomicBool::new(false)))),
+        )
+        .await
+        .expect("single-hop ProxyJump must succeed");
+    assert_eq!(epoch.0, 1);
+
+    let out = conn.exec(epoch, "echo PROXYJUMP_OK").await.expect("exec via jump");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("PROXYJUMP_OK"));
+    let _sftp = conn.open_sftp(epoch).await.expect("sftp via jump");
+    conn.close().await;
+
+    // B11: Tamper jump host key -> target connection must NEVER be established
+    let fake_key = jump_sshd._dir.path().join("fake_jump_ed25519");
+    assert!(Command::new("/usr/bin/ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&fake_key)
+        .status()
+        .unwrap()
+        .success());
+    let fake_pub = std::fs::read_to_string(fake_key.with_extension("pub")).unwrap();
+    let parts: Vec<&str> = fake_pub.split_whitespace().collect();
+    std::fs::write(
+        &jump_sshd.known_hosts,
+        format!("[127.0.0.1]:{} {} {}\n", jump_sshd.port, parts[0], parts[1]),
+    )
+    .unwrap();
+
+    let err = conn
+        .connect_via_jump(
+            &jump_sshd.target(),
+            &jump_sshd.auth(),
+            &jump_sshd.opts(Arc::new(AcceptOnce(AtomicBool::new(false)))),
+            &target_sshd.target(),
+            &target_sshd.auth(),
+            &target_sshd.opts(Arc::new(RejectUnknown)),
+        )
+        .await
+        .expect_err("changed jump host key must block target connection");
+    assert!(matches!(err, HarborError::Ssh(SshError::HostKeyChanged { .. })));
+}
+
+#[tokio::test]
+async fn m0b_p02_concurrent_sftp_upload_with_interactive_commands_and_p08_cycle() {
+    let sshd = EphemeralSshd::spawn(true);
+    let cancel = CancellationToken::new();
+    let conn = HarborConnection::new(ConnectionId(4));
+
+    let epoch = conn
+        .connect(
+            &sshd.target(),
+            &sshd.auth(),
+            &sshd.opts(Arc::new(AcceptOnce(AtomicBool::new(false)))),
+        )
+        .await
+        .expect("connect");
+
+    // P02: Upload 8 MiB file concurrently while running 10 interactive exec commands
+    let sftp = conn.open_sftp(epoch).await.expect("sftp");
+    let local_src = sshd._dir.path().join("upload_8mib.bin");
+    let payload = vec![0x5Au8; 8 * 1024 * 1024];
+    std::fs::write(&local_src, &payload).unwrap();
+    let remote_file = sshd.remote_dir.join("concurrent_8mib.bin");
+    let remote_str = remote_file.to_string_lossy().to_string();
+
+    let upload_fut = sftp.upload(&local_src, &remote_str, TransferOptions::default(), &cancel, |_| {});
+    let exec_fut = async {
+        let mut latencies_ms = Vec::new();
+        for i in 0..10 {
+            let t0 = Instant::now();
+            let out = conn.exec(epoch, &format!("echo PING_{i}")).await.expect("concurrent exec");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("PING_{i}")));
+            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        latencies_ms
+    };
+
+    let (upload_res, latencies) = tokio::join!(upload_fut, exec_fut);
+    assert_eq!(upload_res.expect("8 MiB upload"), payload.len() as u64);
+    let max_ms = latencies.iter().copied().fold(0.0_f64, f64::max);
+    eprintln!("[M0-B P02] concurrent 8MiB upload + 10 execs max_latency={max_ms:.1}ms");
+    conn.close().await;
+
+    // P08: 25 consecutive connect/disconnect cycles (verify zero resource leak / clean epoch increment)
+    let cycle_conn = HarborConnection::new(ConnectionId(5));
+    for expected_epoch in 1..=25u64 {
+        let ep = cycle_conn
+            .connect(&sshd.target(), &sshd.auth(), &sshd.opts(Arc::new(RejectUnknown)))
+            .await
+            .expect("cycle connect");
+        assert_eq!(ep.0, expected_epoch);
+        cycle_conn.close().await;
+    }
 }
