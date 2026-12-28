@@ -11,8 +11,8 @@ use crate::flow_control::{
 use crate::pty_manager::{FrameSink, MAX_INPUT_BYTES, MAX_PANES_PER_WINDOW};
 use protocol_ssh::{
     Auth, CancellationToken, ConnectOptions, FileKnownHosts, HostKeyDecider, HostKeyDecision,
-    HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, SftpClient, ShellEvent,
-    ShellWriter, SshError, SshSession, Target, TransferOptions,
+    HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, RemoteStat, SftpClient,
+    ShellEvent, ShellWriter, SshError, SshSession, Target, TransferOptions,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,6 +71,48 @@ pub struct HarborRemoteEntry {
     pub size: Option<u64>,
     pub modified: Option<u32>,
     pub permissions: Option<u32>,
+}
+
+/// Max size for M5 conditional remote-edit staging (10 MiB).
+pub const MAX_REMOTE_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteEditHandle {
+    pub edit_id: u64,
+    pub pane_id: u32,
+    pub epoch: u64,
+    pub display_name: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub initial_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SaveEditOutcome {
+    Saved {
+        bytes_written: u64,
+        new_sha256: String,
+    },
+    NoChanges,
+    CommitOutcomeUnknown {
+        target: String,
+        staged_temp: String,
+        local_path: String,
+        local_sha256: String,
+        recovery_file: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RemoteEditSession {
+    remote_path: String,
+    local_dir: PathBuf,
+    local_path: PathBuf,
+    expected_stat: RemoteStat,
+    last_sha256: String,
+    preserve_on_close: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +252,8 @@ struct SshPaneSession {
     /// `sftp_list` completions never wipe EntryIds still visible in the UI.
     entry_snapshots: Mutex<VecDeque<HashMap<u64, String>>>,
     next_entry_id: AtomicU64,
+    edits: Mutex<HashMap<u64, RemoteEditSession>>,
+    next_edit_id: AtomicU64,
 }
 
 const MAX_ENTRY_SNAPSHOTS: usize = 4;
@@ -441,6 +485,8 @@ impl SshManager {
             active_transfers: Mutex::new(HashMap::new()),
             entry_snapshots: Mutex::new(VecDeque::with_capacity(MAX_ENTRY_SNAPSHOTS)),
             next_entry_id: AtomicU64::new(1),
+            edits: Mutex::new(HashMap::new()),
+            next_edit_id: AtomicU64::new(1),
         });
 
         self.panes
@@ -891,6 +937,200 @@ impl SshManager {
         sftp.delete(&remote_path).await.map_err(format_ssh_error)
     }
 
+    pub async fn sftp_open_for_edit(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        entry_id: u64,
+        edit_root: &Path,
+    ) -> Result<RemoteEditHandle, String> {
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let sftp = pane
+            .sftp
+            .clone()
+            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
+        let remote_path = pane
+            .resolve_entry(entry_id)
+            .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
+        let display_name = Path::new(&remote_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("remote-file")
+            .to_string();
+
+        let (bytes, stat) = sftp
+            .read_file(&remote_path, MAX_REMOTE_EDIT_BYTES)
+            .await
+            .map_err(format_ssh_error)?;
+
+        let edit_id = pane.next_edit_id.fetch_add(1, Ordering::Relaxed);
+        let safe_name: String = display_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let local_dir = edit_root.join(format!("p{pane_id}-e{epoch}-ed{edit_id}"));
+        std::fs::create_dir_all(&local_dir)
+            .map_err(|e| format!("failed to create remote-edit staging dir: {e}"))?;
+        let local_path = local_dir.join(if safe_name.is_empty() {
+            "file.txt"
+        } else {
+            &safe_name
+        });
+        std::fs::write(&local_path, &bytes)
+            .map_err(|e| format!("failed to stage remote file locally: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let initial_sha256 = sha256_bytes_hex(&bytes);
+        pane.edits.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            edit_id,
+            RemoteEditSession {
+                remote_path: remote_path.clone(),
+                local_dir,
+                local_path: local_path.clone(),
+                expected_stat: stat,
+                last_sha256: initial_sha256.clone(),
+                preserve_on_close: false,
+            },
+        );
+
+        Ok(RemoteEditHandle {
+            edit_id,
+            pane_id,
+            epoch,
+            display_name,
+            remote_path,
+            local_path: local_path.to_string_lossy().to_string(),
+            initial_sha256,
+        })
+    }
+
+    pub async fn sftp_save_edited(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        edit_id: u64,
+        force_overwrite: bool,
+    ) -> Result<SaveEditOutcome, String> {
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let sftp = pane
+            .sftp
+            .clone()
+            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
+        let sess = pane
+            .edits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&edit_id)
+            .cloned()
+            .ok_or_else(|| format!("EDIT_SESSION_NOT_FOUND: {edit_id}"))?;
+
+        let local_bytes = std::fs::read(&sess.local_path)
+            .map_err(|e| format!("failed to read local edited copy: {e}"))?;
+        let new_sha = sha256_bytes_hex(&local_bytes);
+        if !force_overwrite && new_sha == sess.last_sha256 {
+            return Ok(SaveEditOutcome::NoChanges);
+        }
+
+        let (exp_stat, exp_sha) = if force_overwrite {
+            (None, None)
+        } else {
+            (Some(&sess.expected_stat), Some(sess.last_sha256.as_str()))
+        };
+
+        match sftp
+            .replace_file_atomic(
+                &sess.remote_path,
+                &local_bytes,
+                exp_stat,
+                exp_sha,
+                MAX_REMOTE_EDIT_BYTES,
+            )
+            .await
+        {
+            Ok(new_stat) => {
+                if let Some(entry) = pane
+                    .edits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&edit_id)
+                {
+                    entry.expected_stat = new_stat;
+                    entry.last_sha256 = new_sha.clone();
+                    entry.preserve_on_close = false;
+                }
+                Ok(SaveEditOutcome::Saved {
+                    bytes_written: local_bytes.len() as u64,
+                    new_sha256: new_sha,
+                })
+            }
+            Err(SshError::CommitOutcomeUnknown {
+                target,
+                staged_temp,
+                reason,
+            }) => {
+                // Persist recovery metadata and mark preserve_on_close=true so local copy is NEVER deleted
+                let recovery_path = sess.local_dir.join(format!("recovery-ed{edit_id}.json"));
+                let recovery_json = format!(
+                    "{{\n  \"pane_id\": {pane_id},\n  \"epoch\": {epoch},\n  \"target\": {:?},\n  \"staged_temp\": {:?},\n  \"local_path\": {:?},\n  \"local_sha256\": {:?},\n  \"reason\": {:?}\n}}\n",
+                    target,
+                    staged_temp,
+                    sess.local_path.to_string_lossy(),
+                    new_sha,
+                    reason
+                );
+                let _ = std::fs::write(&recovery_path, recovery_json);
+                if let Some(entry) = pane
+                    .edits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&edit_id)
+                {
+                    entry.preserve_on_close = true;
+                }
+                Ok(SaveEditOutcome::CommitOutcomeUnknown {
+                    target,
+                    staged_temp,
+                    local_path: sess.local_path.to_string_lossy().to_string(),
+                    local_sha256: new_sha,
+                    recovery_file: recovery_path.to_string_lossy().to_string(),
+                    reason,
+                })
+            }
+            Err(e) => Err(format_ssh_error(e)),
+        }
+    }
+
+    pub fn sftp_discard_edit(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        edit_id: u64,
+    ) -> Result<(), String> {
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        if let Some(sess) = pane
+            .edits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&edit_id)
+        {
+            let _ = std::fs::remove_dir_all(&sess.local_dir);
+        }
+        Ok(())
+    }
+
     pub fn cancel_transfers(
         &self,
         window_label: &str,
@@ -958,6 +1198,27 @@ impl SshManager {
                 }
             })
             .await;
+
+            // Only remove clean, saved local edit copies; NEVER delete unsaved local edits
+            // or CommitOutcomeUnknown recovery copies on pane close.
+            let sessions: Vec<RemoteEditSession> = pane
+                .edits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            for sess in sessions {
+                if sess.preserve_on_close {
+                    continue;
+                }
+                let is_clean = std::fs::read(&sess.local_path)
+                    .map(|b| sha256_bytes_hex(&b) == sess.last_sha256)
+                    .unwrap_or(true);
+                if is_clean {
+                    let _ = std::fs::remove_dir_all(&sess.local_dir);
+                }
+            }
         }
     }
 
@@ -994,6 +1255,13 @@ fn join_remote(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Collision-free TrustDomain encoding (canonical lowercase host + port + SHA-256 suffix).

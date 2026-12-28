@@ -36,6 +36,9 @@
     "allow-sftp-mkdir",
     "allow-sftp-rename",
     "allow-sftp-delete",
+    "allow-sftp-open-for-edit",
+    "allow-sftp-save-edited",
+    "allow-sftp-discard-edit",
     "allow-sftp-cancel"
   ]
 }

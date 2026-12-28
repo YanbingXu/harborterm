@@ -297,6 +297,12 @@
           "markdownDescription": "Enables the sftp_delete command without any pre-configured scope."
         },
         {
+          "description": "Enables the sftp_discard_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-discard-edit",
+          "markdownDescription": "Enables the sftp_discard_edit command without any pre-configured scope."
+        },
+        {
           "description": "Enables the sftp_download command without any pre-configured scope.",
           "type": "string",
           "const": "allow-sftp-download",
@@ -315,10 +321,22 @@
           "markdownDescription": "Enables the sftp_mkdir command without any pre-configured scope."
         },
         {
+          "description": "Enables the sftp_open_for_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-open-for-edit",
+          "markdownDescription": "Enables the sftp_open_for_edit command without any pre-configured scope."
+        },
+        {
           "description": "Enables the sftp_rename command without any pre-configured scope.",
           "type": "string",
           "const": "allow-sftp-rename",
           "markdownDescription": "Enables the sftp_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_save_edited command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-save-edited",
+          "markdownDescription": "Enables the sftp_save_edited command without any pre-configured scope."
         },
         {
           "description": "Enables the sftp_upload command without any pre-configured scope.",
@@ -477,6 +495,12 @@
           "markdownDescription": "Denies the sftp_delete command without any pre-configured scope."
         },
         {
+          "description": "Denies the sftp_discard_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-discard-edit",
+          "markdownDescription": "Denies the sftp_discard_edit command without any pre-configured scope."
+        },
+        {
           "description": "Denies the sftp_download command without any pre-configured scope.",
           "type": "string",
           "const": "deny-sftp-download",
@@ -495,10 +519,22 @@
           "markdownDescription": "Denies the sftp_mkdir command without any pre-configured scope."
         },
         {
+          "description": "Denies the sftp_open_for_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-open-for-edit",
+          "markdownDescription": "Denies the sftp_open_for_edit command without any pre-configured scope."
+        },
+        {
           "description": "Denies the sftp_rename command without any pre-configured scope.",
           "type": "string",
           "const": "deny-sftp-rename",
           "markdownDescription": "Denies the sftp_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_save_edited command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-save-edited",
+          "markdownDescription": "Denies the sftp_save_edited command without any pre-configured scope."
         },
         {
           "description": "Denies the sftp_upload command without any pre-configured scope.",

@@ -5,7 +5,7 @@ use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
 use harborterm_core::ssh_config::{parse_ssh_config_file, SshConfigImportReport};
 use harborterm_core::ssh_manager::{
     HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, KbdPromptSink,
-    ProgressSink, SshManager, SshPaneConnected,
+    ProgressSink, RemoteEditHandle, SaveEditOutcome, SshManager, SshPaneConnected,
 };
 use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
 use serde::Serialize;
@@ -45,6 +45,7 @@ struct AppState {
     profiles: Arc<ProfileStore>,
     pty: Arc<PtyManager>,
     ssh: Arc<SshManager>,
+    edit_root: PathBuf,
     file_grants: Mutex<HashMap<String, FileGrantRecord>>,
     next_grant_id: AtomicU64,
 }
@@ -717,6 +718,53 @@ async fn sftp_delete(
 }
 
 #[tauri::command]
+async fn sftp_open_for_edit(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    entry_id: u64,
+    state: State<'_, AppState>,
+) -> Result<RemoteEditHandle, String> {
+    let label = verify_main_window(&window)?.to_string();
+    let handle = state
+        .ssh
+        .sftp_open_for_edit(&label, pane_id, epoch, entry_id, &state.edit_root)
+        .await?;
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(["-t", &handle.local_path])
+        .spawn();
+    Ok(handle)
+}
+
+#[tauri::command]
+async fn sftp_save_edited(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    edit_id: u64,
+    force_overwrite: bool,
+    state: State<'_, AppState>,
+) -> Result<SaveEditOutcome, String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .sftp_save_edited(&label, pane_id, epoch, edit_id, force_overwrite)
+        .await
+}
+
+#[tauri::command]
+fn sftp_discard_edit(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    edit_id: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state.ssh.sftp_discard_edit(label, pane_id, epoch, edit_id)
+}
+
+#[tauri::command]
 fn sftp_cancel(
     window: WebviewWindow,
     pane_id: u32,
@@ -824,6 +872,7 @@ pub fn run() {
     );
     let pty = Arc::new(PtyManager::new());
     let ssh = Arc::new(SshManager::new(data_dir.join("known_hosts")));
+    let edit_root = data_dir.join("remote-edit");
 
     let pty_exit = pty.clone();
     let ssh_exit = ssh.clone();
@@ -834,6 +883,7 @@ pub fn run() {
             profiles,
             pty,
             ssh,
+            edit_root,
             file_grants: Mutex::new(HashMap::new()),
             next_grant_id: AtomicU64::new(1),
         })
@@ -907,6 +957,9 @@ pub fn run() {
             sftp_mkdir,
             sftp_rename,
             sftp_delete,
+            sftp_open_for_edit,
+            sftp_save_edited,
+            sftp_discard_edit,
             sftp_cancel,
         ])
         .build(tauri::generate_context!())

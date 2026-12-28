@@ -30,6 +30,9 @@ fn main() {
             "sftp_mkdir",
             "sftp_rename",
             "sftp_delete",
+            "sftp_open_for_edit",
+            "sftp_save_edited",
+            "sftp_discard_edit",
             "sftp_cancel",
         ]),
     );

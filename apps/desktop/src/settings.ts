@@ -21,6 +21,8 @@ export interface TerminalSettings {
   cursorBlink: boolean;
   optionAsMeta: boolean;
   multilinePasteGuard: boolean;
+  /** Conditional M5 feature flag per acceptance/manifest.yaml (default OFF). */
+  remoteEditExplicitOverwrite: boolean;
 }
 
 export const DEFAULT_SETTINGS: TerminalSettings = {
@@ -33,6 +35,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   cursorBlink: true,
   optionAsMeta: false,
   multilinePasteGuard: true,
+  remoteEditExplicitOverwrite: false,
 };
 
 export const FONT_PRESETS: { label: string; value: string }[] = [
@@ -267,6 +270,10 @@ export function loadSettings(): TerminalSettings {
         typeof parsed.multilinePasteGuard === "boolean"
           ? parsed.multilinePasteGuard
           : DEFAULT_SETTINGS.multilinePasteGuard,
+      remoteEditExplicitOverwrite:
+        typeof parsed.remoteEditExplicitOverwrite === "boolean"
+          ? parsed.remoteEditExplicitOverwrite
+          : DEFAULT_SETTINGS.remoteEditExplicitOverwrite,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

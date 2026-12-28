@@ -12,6 +12,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File;
 use russh_sftp::protocol::OpenFlags;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -490,22 +491,110 @@ impl SftpClient {
         Ok((data, stat))
     }
 
-    /// Replaces an existing file with `data`.
+    /// Replaces an existing file atomically using `posix-rename@openssh.com` v1.
     ///
-    /// Per HarborTerm ADR-003 & contracts/files.md, non-atomic two-step rename
-    /// (`remote -> backup`, `tmp -> remote`) is forbidden for production overwrite.
-    /// Until `posix-rename@openssh.com` is negotiated on russh-sftp 4.x, this
-    /// explicitly refuses in-place replacement and preserves the remote file intact.
+    /// Security & integrity guarantees (per ADR-003 & contracts/files.md):
+    /// 1. When `expected_stat` / `expected_sha256` are provided, verifies BOTH metadata
+    ///    AND remote SHA-256 content digest before staging (catching same-size, same-second
+    ///    modifications; note a minimal residual race window between check and atomic rename
+    ///    is inherent to SFTP v3 and documented in contracts/files.md).
+    /// 2. Writes full content to a sibling temp file, syncs permissions/ownership, and
+    ///    commits via `posix-rename@openssh.com`.
+    /// 3. If the server does not support `posix-rename@openssh.com`, removes `tmp` and
+    ///    returns `SshError::AtomicReplaceUnsupported` (original untouched).
+    /// 4. On transport/timeout error during commit, preserves `tmp` and returns
+    ///    `SshError::CommitOutcomeUnknown` with exact `staged_temp` for recovery.
     pub async fn replace_file(
         &self,
         remote: &str,
-        _data: &[u8],
-        _expected: &RemoteStat,
+        data: &[u8],
+        expected: &RemoteStat,
     ) -> Result<RemoteStat, SshError> {
-        Err(SshError::AtomicReplaceUnsupported {
-            target: remote.to_owned(),
-            staged_temp: String::new(),
-        })
+        self.replace_file_atomic(remote, data, Some(expected), None, 10 * 1024 * 1024)
+            .await
+    }
+
+    pub async fn replace_file_atomic(
+        &self,
+        remote: &str,
+        data: &[u8],
+        expected_stat: Option<&RemoteStat>,
+        expected_sha256: Option<&str>,
+        max_check_bytes: u64,
+    ) -> Result<RemoteStat, SshError> {
+        let current = self.stat(remote).await?;
+        if let Some(exp) = expected_stat {
+            if current.size != exp.size || current.modified != exp.modified {
+                return Err(SshError::Modified(remote.to_owned()));
+            }
+        }
+        if let Some(exp_sha) = expected_sha256 {
+            let (remote_bytes, _) = self.read_file(remote, max_check_bytes).await?;
+            let remote_sha: String = Sha256::digest(&remote_bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if remote_sha != exp_sha {
+                return Err(SshError::Modified(remote.to_owned()));
+            }
+        }
+
+        let (tmp, mut dst) = self.create_temp(remote, current.permissions).await?;
+        let written = async {
+            dst.write_all(data).await?;
+            dst.shutdown().await
+        }
+        .await;
+        drop(dst);
+        if let Err(e) = written {
+            let _ = self.inner.remove_file(&tmp).await;
+            return Err(e.into());
+        }
+
+        if let (Ok(old), Ok(new)) = (
+            self.inner.metadata(remote).await,
+            self.inner.metadata(&tmp).await,
+        ) && old.uid.is_some()
+            && old.gid.is_some()
+            && (old.uid, old.gid) != (new.uid, new.gid)
+        {
+            let attrs = russh_sftp::protocol::FileAttributes {
+                uid: old.uid,
+                gid: old.gid,
+                ..Default::default()
+            };
+            let _ = self.inner.set_metadata(&tmp, attrs).await;
+        }
+        if let Some(mode) = current.permissions {
+            let attrs = russh_sftp::protocol::FileAttributes {
+                permissions: Some(mode & 0o7777),
+                ..Default::default()
+            };
+            let _ = self.inner.set_metadata(&tmp, attrs).await;
+        }
+
+        match self.inner.posix_rename(&tmp, remote).await {
+            Ok(true) => self.stat(remote).await,
+            Ok(false) => {
+                let _ = self.inner.remove_file(&tmp).await;
+                Err(SshError::AtomicReplaceUnsupported {
+                    target: remote.to_owned(),
+                    staged_temp: tmp,
+                })
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if !matches!(e, SftpError::Status(_)) {
+                    return Err(SshError::CommitOutcomeUnknown {
+                        target: remote.to_owned(),
+                        staged_temp: tmp,
+                        reason: msg,
+                    });
+                }
+                let _ = self.inner.remove_file(&tmp).await;
+                Err(e.into())
+            }
+        }
     }
 
     pub async fn close(self) -> Result<(), SshError> {

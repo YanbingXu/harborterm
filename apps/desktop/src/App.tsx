@@ -106,6 +106,29 @@ interface LocalFileGrant {
   file_name: string;
 }
 
+interface RemoteEditHandle {
+  edit_id: number;
+  pane_id: number;
+  epoch: number;
+  display_name: string;
+  remote_path: string;
+  local_path: string;
+  initial_sha256: string;
+}
+
+type SaveEditOutcome =
+  | { status: "saved"; bytes_written: number; new_sha256: string }
+  | { status: "no_changes" }
+  | {
+      status: "commit_outcome_unknown";
+      target: string;
+      staged_temp: string;
+      local_path: string;
+      local_sha256: string;
+      recovery_file: string;
+      reason: string;
+    };
+
 interface SftpPaneState {
   path: string;
   pathInput: string;
@@ -411,6 +434,13 @@ export function App() {
     | { kind: "delete"; paneId: number; epoch: number; remoteDir: string; host: string; entry: RemoteEntry }
     | null
   >(null);
+  // Conditional M5 remote edit sessions (gated by settings.remoteEditExplicitOverwrite)
+  const [activeEdits, setActiveEdits] = useState<RemoteEditHandle[]>([]);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [editConflict, setEditConflict] = useState<{
+    handle: RemoteEditHandle;
+    message: string;
+  } | null>(null);
 
   // M3: Terminal Find bar & Multi-line Paste Guard
   const [findOpen, setFindOpen] = useState(false);
@@ -1115,6 +1145,72 @@ export function App() {
     await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans });
   };
 
+  const handleOpenForEdit = async (entry: RemoteEntry) => {
+    if (!activeStats || activeStats.kind !== "ssh" || activeStats.backendPaneId <= 0) return;
+    const frozenPaneId = activeStats.backendPaneId;
+    const frozenEpoch = activeStats.epoch;
+    const key = sftpKeyOf(frozenPaneId, frozenEpoch);
+    updateSftpState(key, (prev) => ({ ...prev, error: null }));
+    setEditNotice(null);
+    try {
+      const handle = await invoke<RemoteEditHandle>("sftp_open_for_edit", {
+        paneId: frozenPaneId,
+        epoch: frozenEpoch,
+        entryId: entry.entry_id,
+      });
+      setActiveEdits((prev) => [...prev, handle]);
+      setEditNotice(`Opened ${handle.display_name} locally. Click "Save Back" after editing.`);
+    } catch (e) {
+      updateSftpState(key, (prev) => ({ ...prev, error: String(e) }));
+    }
+  };
+
+  const handleSaveEdit = async (handle: RemoteEditHandle, forceOverwrite = false) => {
+    const key = sftpKeyOf(handle.pane_id, handle.epoch);
+    updateSftpState(key, (prev) => ({ ...prev, error: null }));
+    setEditNotice(null);
+    try {
+      const res = await invoke<SaveEditOutcome>("sftp_save_edited", {
+        paneId: handle.pane_id,
+        epoch: handle.epoch,
+        editId: handle.edit_id,
+        forceOverwrite,
+      });
+      if (res.status === "no_changes") {
+        setEditNotice(`No local changes detected in ${handle.display_name}.`);
+      } else if (res.status === "saved") {
+        setEditNotice(
+          `Saved ${handle.display_name} (${formatBytes(res.bytes_written)}) via atomic posix-rename.`
+        );
+        const curPath = sftpByPane[key]?.path;
+        if (curPath) {
+          await loadSftpDir(handle.pane_id, handle.epoch, curPath);
+        }
+      } else if (res.status === "commit_outcome_unknown") {
+        updateSftpState(key, (prev) => ({
+          ...prev,
+          error: `COMMIT_OUTCOME_UNKNOWN (${res.reason}). Local copy preserved at ${res.local_path}; recovery record: ${res.recovery_file}`,
+        }));
+      }
+    } catch (e) {
+      const msg = String(e);
+      if (!forceOverwrite && msg.includes("REMOTE_MODIFIED_CONFLICT")) {
+        setEditConflict({ handle, message: msg });
+      } else {
+        updateSftpState(key, (prev) => ({ ...prev, error: msg }));
+      }
+    }
+  };
+
+  const handleDiscardEdit = async (handle: RemoteEditHandle) => {
+    setActiveEdits((prev) => prev.filter((e) => e.edit_id !== handle.edit_id));
+    await invoke("sftp_discard_edit", {
+      paneId: handle.pane_id,
+      epoch: handle.epoch,
+      editId: handle.edit_id,
+    }).catch(() => {});
+  };
+
   // P0-3: Execute mkdir/rename/delete strictly against the frozen (paneId, epoch, remoteDir)
   const handleConfirmSftpAction = async () => {
     if (!sftpAction) return;
@@ -1723,6 +1819,42 @@ export function App() {
                             </button>
                           </div>
                         ))}
+                        {editNotice && (
+                          <div className="info-banner">
+                            <span>{editNotice}</span>
+                            <button className="icon-btn" onClick={() => setEditNotice(null)}>
+                              ×
+                            </button>
+                          </div>
+                        )}
+                        {activeEdits
+                          .filter(
+                            (ed) =>
+                              ed.pane_id === activeStats.backendPaneId &&
+                              ed.epoch === activeStats.epoch
+                          )
+                          .map((ed) => (
+                            <div key={ed.edit_id} className="info-banner">
+                              <span style={{ wordBreak: "break-all" }}>
+                                Editing: <strong>{ed.display_name}</strong>
+                              </span>
+                              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                                <button
+                                  className="tb-btn btn-primary"
+                                  onClick={() => void handleSaveEdit(ed, false)}
+                                >
+                                  Save Back
+                                </button>
+                                <button
+                                  className="icon-btn"
+                                  title="Discard local copy"
+                                  onClick={() => void handleDiscardEdit(ed)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+                          ))}
                         {activeSftpState.error && (
                           <div className="error-box">{activeSftpState.error}</div>
                         )}
@@ -1756,13 +1888,24 @@ export function App() {
                                   </span>
                                 </button>
                                 {entry.kind !== "dir" && (
-                                  <button
-                                    className="icon-btn"
-                                    title="Download"
-                                    onClick={() => void handleDownloadEntry(entry)}
-                                  >
-                                    ⬇
-                                  </button>
+                                  <>
+                                    {settings.remoteEditExplicitOverwrite && (
+                                      <button
+                                        className="icon-btn"
+                                        title="Edit in Local Editor (M5 Atomic Save Back)"
+                                        onClick={() => void handleOpenForEdit(entry)}
+                                      >
+                                        📝
+                                      </button>
+                                    )}
+                                    <button
+                                      className="icon-btn"
+                                      title="Download"
+                                      onClick={() => void handleDownloadEntry(entry)}
+                                    >
+                                      ⬇
+                                    </button>
+                                  </>
                                 )}
                                 <button
                                   className="icon-btn"
@@ -2292,6 +2435,20 @@ export function App() {
                 />
                 Confirm before pasting multi-line text
               </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.remoteEditExplicitOverwrite}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      remoteEditExplicitOverwrite: e.target.checked,
+                    }))
+                  }
+                />
+                Enable Remote Edit &amp; Explicit Atomic Save Back (M5)
+              </label>
             </div>
             <div className="modal-actions">
               <button
@@ -2305,6 +2462,35 @@ export function App() {
                 onClick={() => setSettingsOpen(false)}
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* M5: Remote Edit Version Conflict Guard Modal */}
+      {editConflict && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>Remote File Conflict Detected</h3>
+            <p>{editConflict.message}</p>
+            <p>
+              HarborTerm verified remote metadata &amp; SHA-256 and blocked overwrite to prevent
+              data loss. Your local edited copy is preserved.
+            </p>
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setEditConflict(null)}>
+                Cancel (Keep Local Copy)
+              </button>
+              <button
+                className="tb-btn btn-danger"
+                onClick={() => {
+                  const h = editConflict.handle;
+                  setEditConflict(null);
+                  void handleSaveEdit(h, true);
+                }}
+              >
+                Overwrite Remote Anyway
               </button>
             </div>
           </div>

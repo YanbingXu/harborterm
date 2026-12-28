@@ -15,7 +15,7 @@ use harborterm_core::flow_control::decode_binary_frame;
 use harborterm_core::protocol_ssh::Auth;
 use harborterm_core::pty_manager::FrameSink;
 use harborterm_core::ssh_manager::{
-    HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, ProgressSink, SshManager,
+    HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, ProgressSink, SaveEditOutcome, SshManager,
 };
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -701,4 +701,106 @@ async fn b16_proxy_jump_trust_domain_isolation() {
         "target behind bastion B must have isolated TrustDomain from bastion A"
     );
     mgr.close_pane(Some("main"), conn_b.pane_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m5_atomic_posix_rename_same_size_same_mtime_conflict_and_close_preserve() {
+    let sshd = IsolatedSshd::start(true, false);
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let mgr = Arc::new(SshManager::new(state_dir.path().join("known_hosts")));
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let sink_noop: FrameSink = Arc::new(|_| Ok(()));
+    let conn = mgr
+        .connect_pane(
+            "main",
+            "127.0.0.1".into(),
+            sshd.port,
+            sshd.user.clone(),
+            Auth::KeyFile {
+                path: sshd.user_key.clone(),
+                passphrase: None,
+            },
+            None,
+            24,
+            80,
+            auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptOnce, prompts),
+            None,
+            sink_noop,
+        )
+        .await
+        .expect("connect for M5 atomic edit test");
+
+    let remote_dir = sshd.dir.path().join("m5_atomic_dir");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote_file = remote_dir.join("app.conf");
+    std::fs::write(&remote_file, b"mode=AAAA\n").unwrap();
+
+    let (_c, entries) = mgr
+        .sftp_list(
+            "main",
+            conn.pane_id,
+            conn.epoch,
+            &remote_dir.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| e.display_name == "app.conf")
+        .expect("app.conf listed");
+
+    let edit_root = state_dir.path().join("remote-edit");
+    let handle = mgr
+        .sftp_open_for_edit("main", conn.pane_id, conn.epoch, entry.entry_id, &edit_root)
+        .await
+        .expect("sftp_open_for_edit");
+    let local_copy = PathBuf::from(&handle.local_path);
+
+    // 1. Clean edit -> true posix-rename@openssh.com atomic save succeeds
+    std::fs::write(&local_copy, b"mode=BBBB\n").unwrap();
+    let res = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
+        .await
+        .expect("atomic posix-rename save");
+    assert!(matches!(res, SaveEditOutcome::Saved { bytes_written: 10, .. }));
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"mode=BBBB\n");
+
+    // 2. Same-size AND same-second mtime concurrent remote modification -> SHA-256 check MUST block!
+    let prev_mtime = std::fs::metadata(&remote_file).unwrap().modified().unwrap();
+    std::fs::write(&remote_file, b"mode=XXXX\n").unwrap(); // exact same 10-byte length!
+    let f = std::fs::OpenOptions::new().write(true).open(&remote_file).unwrap();
+    f.set_modified(prev_mtime).unwrap();
+    drop(f);
+
+    std::fs::write(&local_copy, b"mode=CCCC\n").unwrap();
+    let conflict = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
+        .await
+        .unwrap_err();
+    assert!(
+        conflict.contains("REMOTE_MODIFIED_CONFLICT"),
+        "SHA-256 check must catch same-size/same-mtime edit, got: {conflict}"
+    );
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"mode=XXXX\n");
+
+    // 3. Explicit force_overwrite=true succeeds via atomic posix-rename
+    let forced = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, true)
+        .await
+        .expect("explicit force overwrite");
+    assert!(matches!(forced, SaveEditOutcome::Saved { bytes_written: 10, .. }));
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"mode=CCCC\n");
+
+    // 4. Unsaved local modification MUST be preserved when closing pane (never silently deleted!)
+    std::fs::write(&local_copy, b"mode=UNSAVED_LOCAL_WORK\n").unwrap();
+    mgr.close_pane(Some("main"), conn.pane_id).await;
+    assert!(
+        local_copy.exists(),
+        "unsaved local edit copy must NEVER be deleted when closing pane"
+    );
+    assert_eq!(
+        std::fs::read(&local_copy).unwrap(),
+        b"mode=UNSAVED_LOCAL_WORK\n"
+    );
 }

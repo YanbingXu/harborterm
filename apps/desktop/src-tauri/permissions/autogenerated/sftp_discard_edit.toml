@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sftp-discard-edit"
+description = "Enables the sftp_discard_edit command without any pre-configured scope."
+commands.allow = ["sftp_discard_edit"]
+
+[[permission]]
+identifier = "deny-sftp-discard-edit"
+description = "Denies the sftp_discard_edit command without any pre-configured scope."
+commands.deny = ["sftp_discard_edit"]

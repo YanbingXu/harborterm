@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sftp-save-edited"
+description = "Enables the sftp_save_edited command without any pre-configured scope."
+commands.allow = ["sftp_save_edited"]
+
+[[permission]]
+identifier = "deny-sftp-save-edited"
+description = "Denies the sftp_save_edited command without any pre-configured scope."
+commands.deny = ["sftp_save_edited"]
