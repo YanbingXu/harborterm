@@ -11,11 +11,10 @@ use crate::flow_control::{
 use crate::pty_manager::{FrameSink, MAX_INPUT_BYTES, MAX_PANES_PER_WINDOW};
 use protocol_ssh::{
     Auth, CancellationToken, ConnectOptions, FileKnownHosts, HostKeyDecider, HostKeyDecision,
-    HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, RemoteStat, SftpClient,
-    ShellEvent, ShellWriter, SshError, SshSession, Target, TransferOptions,
+    HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, SftpClient, ShellEvent,
+    ShellWriter, SshError, SshSession, Target, TransferOptions,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -71,36 +70,6 @@ pub struct HarborRemoteEntry {
     pub size: Option<u64>,
     pub modified: Option<u32>,
     pub permissions: Option<u32>,
-}
-
-/// Max size for M5 remote-edit local staging (10 MiB).
-pub const MAX_REMOTE_EDIT_BYTES: u64 = 10 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RemoteEditHandle {
-    pub edit_id: u64,
-    pub pane_id: u32,
-    pub epoch: u64,
-    pub display_name: String,
-    pub remote_path: String,
-    pub local_path: String,
-    pub initial_sha256: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SaveEditResult {
-    pub bytes_written: u64,
-    pub new_sha256: String,
-    pub modified_changed: bool,
-}
-
-#[derive(Debug, Clone)]
-struct RemoteEditSession {
-    remote_path: String,
-    local_dir: PathBuf,
-    local_path: PathBuf,
-    expected_stat: RemoteStat,
-    last_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,11 +204,9 @@ struct SshPaneSession {
     flow: Arc<Mutex<FlowControlState>>,
     ack_notify: Arc<Notify>,
     cancel: CancellationToken,
-    transfer_cancel: Mutex<CancellationToken>,
+    active_transfers: Mutex<HashMap<u64, CancellationToken>>,
     entries: Mutex<HashMap<u64, String>>,
     next_entry_id: AtomicU64,
-    edits: Mutex<HashMap<u64, RemoteEditSession>>,
-    next_edit_id: AtomicU64,
 }
 
 pub struct SshManager {
@@ -356,6 +323,7 @@ impl SshManager {
         };
 
         let (jump_session, sess) = if let Some(j) = jump {
+            let jump_domain = sanitize_trust_domain(&j.host, j.port);
             let jump_target = Target {
                 host: j.host,
                 port: j.port,
@@ -365,7 +333,13 @@ impl SshManager {
                 .await
                 .map_err(|e| format!("jump host error: {}", format_ssh_error(e)))?;
             let j_arc = Arc::new(j_sess);
-            let target_sess = SshSession::connect_via(j_arc.clone(), &target, &auth, &opts)
+            // P1-3: Isolate ProxyJump target TrustDomain per bastion host:port
+            let scoped_kh_path = self
+                .known_hosts_path
+                .with_file_name(format!("known_hosts.via_{jump_domain}"));
+            let mut target_opts = opts.clone();
+            target_opts.known_hosts = Arc::new(FileKnownHosts::new(scoped_kh_path));
+            let target_sess = SshSession::connect_via(j_arc.clone(), &target, &auth, &target_opts)
                 .await
                 .map_err(format_ssh_error)?;
             (Some(j_arc), target_sess)
@@ -383,21 +357,33 @@ impl SshManager {
             .map_err(format_ssh_error)?;
         let (mut shell_reader, shell_writer) = shell.split();
 
-        let (sftp, sftp_ready, sftp_status_note, initial_remote_dir) = match session.sftp().await {
-            Ok(client) => {
-                let cwd = client
-                    .canonicalize(".")
+        // Bound SFTP subsystem init to 5s so servers with SFTP disabled never stall shell startup for 120s
+        let (sftp, sftp_ready, sftp_status_note, initial_remote_dir) =
+            match tokio::time::timeout(Duration::from_secs(5), session.sftp()).await {
+                Ok(Ok(client)) => {
+                    let cwd = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        client.canonicalize("."),
+                    )
                     .await
-                    .unwrap_or_else(|_| "/".to_string());
-                (Some(Arc::new(client)), true, "Ready".to_string(), cwd)
-            }
-            Err(e) => (
-                None,
-                false,
-                format!("Degraded (SFTP unavailable: {e})"),
-                "/".to_string(),
-            ),
-        };
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_else(|| "/".to_string());
+                    (Some(Arc::new(client)), true, "Ready".to_string(), cwd)
+                }
+                Ok(Err(e)) => (
+                    None,
+                    false,
+                    format!("Degraded (SFTP unavailable: {e})"),
+                    "/".to_string(),
+                ),
+                Err(_) => (
+                    None,
+                    false,
+                    "Degraded (SFTP subsystem timed out)".to_string(),
+                    "/".to_string(),
+                ),
+            };
 
         let pane_id = self.next_pane_id.fetch_add(1, Ordering::Relaxed);
         let epoch = 1u64;
@@ -421,11 +407,9 @@ impl SshManager {
             flow: flow.clone(),
             ack_notify: ack_notify.clone(),
             cancel: cancel.clone(),
-            transfer_cancel: Mutex::new(CancellationToken::new()),
+            active_transfers: Mutex::new(HashMap::new()),
             entries: Mutex::new(HashMap::new()),
             next_entry_id: AtomicU64::new(1),
-            edits: Mutex::new(HashMap::new()),
-            next_edit_id: AtomicU64::new(1),
         });
 
         self.panes
@@ -498,10 +482,22 @@ impl SshManager {
                 st.on_close();
             }
             if let Some(panes_arc) = panes_weak.upgrade() {
-                panes_arc
+                if let Some(removed) = panes_arc
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&pane_id);
+                    .remove(&pane_id)
+                {
+                    let tokens: Vec<CancellationToken> = removed
+                        .active_transfers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain()
+                        .map(|(_, t)| t)
+                        .collect();
+                    for t in tokens {
+                        t.cancel();
+                    }
+                }
             }
         });
 
@@ -676,16 +672,15 @@ impl SshManager {
         };
         let total = std::fs::metadata(local_path).ok().map(|m| m.len());
         let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = {
-            let mut guard = pane.transfer_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            let token = CancellationToken::new();
-            *guard = token.clone();
-            token
-        };
+        let cancel = CancellationToken::new();
+        pane.active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(transfer_id, cancel.clone());
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let bytes = sftp
+        let upload_res = sftp
             .upload(
                 local_path,
                 &remote_path,
@@ -704,7 +699,12 @@ impl SshManager {
                 },
             )
             .await
-            .map_err(format_ssh_error)?;
+            .map_err(format_ssh_error);
+        pane.active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&transfer_id);
+        let bytes = upload_res?;
 
         (progress_sink)(TransferProgressEvent {
             pane_id,
@@ -746,16 +746,15 @@ impl SshManager {
             .unwrap_or("download")
             .to_string();
         let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = {
-            let mut guard = pane.transfer_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            let token = CancellationToken::new();
-            *guard = token.clone();
-            token
-        };
+        let cancel = CancellationToken::new();
+        pane.active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(transfer_id, cancel.clone());
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let bytes = sftp
+        let download_res = sftp
             .download(
                 &remote_path,
                 local_path,
@@ -777,7 +776,12 @@ impl SshManager {
                 },
             )
             .await
-            .map_err(format_ssh_error)?;
+            .map_err(format_ssh_error);
+        pane.active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&transfer_id);
+        let bytes = download_res?;
 
         (progress_sink)(TransferProgressEvent {
             pane_id,
@@ -862,165 +866,6 @@ impl SshManager {
         sftp.delete(&remote_path).await.map_err(format_ssh_error)
     }
 
-    pub async fn sftp_open_for_edit(
-        &self,
-        window_label: &str,
-        pane_id: u32,
-        epoch: u64,
-        entry_id: u64,
-        edit_root: &Path,
-    ) -> Result<RemoteEditHandle, String> {
-        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
-        let sftp = pane
-            .sftp
-            .clone()
-            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
-        let remote_path = pane
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&entry_id)
-            .cloned()
-            .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
-        let display_name = Path::new(&remote_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("remote-file")
-            .to_string();
-
-        let (bytes, stat) = sftp
-            .read_file(&remote_path, MAX_REMOTE_EDIT_BYTES)
-            .await
-            .map_err(format_ssh_error)?;
-
-        let edit_id = pane.next_edit_id.fetch_add(1, Ordering::Relaxed);
-        let safe_name: String = display_name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let local_dir = edit_root.join(format!("p{pane_id}-e{epoch}-ed{edit_id}"));
-        std::fs::create_dir_all(&local_dir)
-            .map_err(|e| format!("failed to create remote-edit staging dir: {e}"))?;
-        let local_path = local_dir.join(if safe_name.is_empty() {
-            "file.txt"
-        } else {
-            &safe_name
-        });
-        std::fs::write(&local_path, &bytes)
-            .map_err(|e| format!("failed to stage remote file locally: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o600));
-        }
-
-        let initial_sha256 = sha256_hex(&bytes);
-        pane.edits.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            edit_id,
-            RemoteEditSession {
-                remote_path: remote_path.clone(),
-                local_dir,
-                local_path: local_path.clone(),
-                expected_stat: stat,
-                last_sha256: initial_sha256.clone(),
-            },
-        );
-
-        Ok(RemoteEditHandle {
-            edit_id,
-            pane_id,
-            epoch,
-            display_name,
-            remote_path,
-            local_path: local_path.to_string_lossy().to_string(),
-            initial_sha256,
-        })
-    }
-
-    pub async fn sftp_save_edited(
-        &self,
-        window_label: &str,
-        pane_id: u32,
-        epoch: u64,
-        edit_id: u64,
-        force_overwrite: bool,
-    ) -> Result<SaveEditResult, String> {
-        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
-        let sftp = pane
-            .sftp
-            .clone()
-            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
-        let sess = pane
-            .edits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&edit_id)
-            .cloned()
-            .ok_or_else(|| format!("EDIT_SESSION_NOT_FOUND: {edit_id}"))?;
-
-        let local_bytes = std::fs::read(&sess.local_path)
-            .map_err(|e| format!("failed to read local edited copy: {e}"))?;
-        let new_sha = sha256_hex(&local_bytes);
-        if !force_overwrite && new_sha == sess.last_sha256 {
-            return Ok(SaveEditResult {
-                bytes_written: 0,
-                new_sha256: new_sha,
-                modified_changed: false,
-            });
-        }
-
-        let expected = if force_overwrite {
-            None
-        } else {
-            Some(&sess.expected_stat)
-        };
-        let new_stat = sftp
-            .replace_file_checked(&sess.remote_path, &local_bytes, expected)
-            .await
-            .map_err(format_ssh_error)?;
-
-        if let Some(entry) = pane
-            .edits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&edit_id)
-        {
-            entry.expected_stat = new_stat;
-            entry.last_sha256 = new_sha.clone();
-        }
-
-        Ok(SaveEditResult {
-            bytes_written: local_bytes.len() as u64,
-            new_sha256: new_sha,
-            modified_changed: true,
-        })
-    }
-
-    pub fn sftp_discard_edit(
-        &self,
-        window_label: &str,
-        pane_id: u32,
-        epoch: u64,
-        edit_id: u64,
-    ) -> Result<(), String> {
-        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
-        if let Some(sess) = pane
-            .edits
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&edit_id)
-        {
-            let _ = std::fs::remove_dir_all(&sess.local_dir);
-        }
-        Ok(())
-    }
-
     pub fn cancel_transfers(&self, window_label: &str, pane_id: u32) -> Result<(), String> {
         let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
         let pane = panes
@@ -1029,10 +874,16 @@ impl SshManager {
         if pane.window_label != window_label {
             return Err("unauthorized window".into());
         }
-        pane.transfer_cancel
+        let tokens: Vec<CancellationToken> = pane
+            .active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .cancel();
+            .values()
+            .cloned()
+            .collect();
+        for t in tokens {
+            t.cancel();
+        }
         Ok(())
     }
 
@@ -1049,30 +900,26 @@ impl SshManager {
             panes.remove(&pane_id)
         };
         if let Some(pane) = maybe {
-            pane.transfer_cancel
+            let tokens: Vec<CancellationToken> = pane
+                .active_transfers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .cancel();
+                .drain()
+                .map(|(_, t)| t)
+                .collect();
+            for t in tokens {
+                t.cancel();
+            }
             pane.cancel.cancel();
             {
                 let mut st = pane.flow.lock().unwrap_or_else(|e| e.into_inner());
                 st.on_close();
             }
             pane.ack_notify.notify_waiters();
-            let _ = pane.writer.close().await;
-            let _ = pane.session.disconnect().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), pane.writer.close()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), pane.session.disconnect()).await;
             if let Some(jump) = &pane.jump_session {
-                let _ = jump.disconnect().await;
-            }
-            let dirs: Vec<PathBuf> = pane
-                .edits
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, s)| s.local_dir)
-                .collect();
-            for d in dirs {
-                let _ = std::fs::remove_dir_all(d);
+                let _ = tokio::time::timeout(Duration::from_secs(3), jump.disconnect()).await;
             }
         }
     }
@@ -1112,11 +959,18 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn sanitize_trust_domain(host: &str, port: u16) -> String {
+    let clean: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{clean}_{port}")
 }
 
 fn format_ssh_error(err: SshError) -> String {

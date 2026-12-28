@@ -497,14 +497,22 @@ async fn b10_b11_production_ssh_manager_single_hop_proxy_jump() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn b13_sftp_disabled_degrades_gracefully_while_shell_stays_usable() {
+async fn b13_sftp_disabled_degrades_fast_and_shell_stays_usable() {
     let sshd = IsolatedSshd::start(false, false);
     let state_dir = tempfile::tempdir().expect("state dir");
     let mgr = Arc::new(SshManager::new(state_dir.path().join("known_hosts")));
 
     let prompts = Arc::new(AtomicUsize::new(0));
-    let sink_noop: FrameSink = Arc::new(|_| Ok(()));
+    let captured_output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap_c = captured_output.clone();
+    let frame_sink: FrameSink = Arc::new(move |frame| {
+        let (_hdr, payload) =
+            decode_binary_frame(&frame).ok_or_else(|| "invalid frame".to_string())?;
+        cap_c.lock().unwrap().extend_from_slice(payload);
+        Ok(())
+    });
 
+    let start = Instant::now();
     let conn = mgr
         .connect_pane(
             "main",
@@ -520,10 +528,15 @@ async fn b13_sftp_disabled_degrades_gracefully_while_shell_stays_usable() {
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptOnce, prompts),
             None,
-            sink_noop,
+            frame_sink,
         )
         .await
         .expect("shell should still connect when SFTP is disabled");
+    assert!(
+        start.elapsed() < Duration::from_secs(12),
+        "SFTP-disabled connect must not stall for 120s, took {:?}",
+        start.elapsed()
+    );
 
     assert!(!conn.sftp_ready);
     assert!(conn.sftp_status_note.starts_with("Degraded"));
@@ -533,103 +546,107 @@ async fn b13_sftp_disabled_degrades_gracefully_while_shell_stays_usable() {
         .unwrap_err();
     assert_eq!(sftp_err, "SFTP_UNAVAILABLE");
 
+    // Verify interactive shell is genuinely usable after SFTP degradation
+    mgr.write_input(
+        "main",
+        conn.pane_id,
+        conn.epoch,
+        conn.stream_generation,
+        b"echo DEGRADED_SHELL_OK_$((7*6))\n",
+    )
+    .await
+    .expect("write shell input");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_marker = false;
+    while Instant::now() < deadline {
+        let text = String::from_utf8_lossy(&captured_output.lock().unwrap()).to_string();
+        if text.contains("DEGRADED_SHELL_OK_42") {
+            saw_marker = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(saw_marker, "shell must remain interactive when SFTP is degraded");
+
     mgr.close_pane(Some("main"), conn.pane_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m5_remote_edit_explicit_save_and_conflict_guard() {
-    let sshd = IsolatedSshd::start(true, false);
+async fn b16_proxy_jump_trust_domain_isolation() {
+    let bastion_a = IsolatedSshd::start(false, true);
+    let bastion_b = IsolatedSshd::start(false, true);
+    let target = IsolatedSshd::start(false, false);
     let state_dir = tempfile::tempdir().expect("state dir");
     let mgr = Arc::new(SshManager::new(state_dir.path().join("known_hosts")));
 
-    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_a = Arc::new(AtomicUsize::new(0));
     let sink_noop: FrameSink = Arc::new(|_| Ok(()));
-    let conn = mgr
+
+    // Connect to target via bastion A -> creates bastion_a scoped known_hosts (2 prompts)
+    let conn_a = mgr
         .connect_pane(
             "main",
             "127.0.0.1".into(),
-            sshd.port,
-            sshd.user.clone(),
+            target.port,
+            target.user.clone(),
             Auth::KeyFile {
-                path: sshd.user_key.clone(),
+                path: target.user_key.clone(),
                 passphrase: None,
             },
-            None,
+            Some(JumpHopConfig {
+                host: "127.0.0.1".into(),
+                port: bastion_a.port,
+                username: bastion_a.user.clone(),
+                auth: Auth::KeyFile {
+                    path: bastion_a.user_key.clone(),
+                    passphrase: None,
+                },
+            }),
             24,
             80,
-            auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptOnce, prompts),
+            auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, prompts_a.clone()),
+            None,
+            sink_noop.clone(),
+        )
+        .await
+        .expect("connect via bastion A");
+    assert_eq!(prompts_a.load(Ordering::SeqCst), 2);
+    mgr.close_pane(Some("main"), conn_a.pane_id).await;
+
+    // Connect to same target port via bastion B -> MUST NOT inherit bastion A's target trust (2 prompts again!)
+    let prompts_b = Arc::new(AtomicUsize::new(0));
+    let conn_b = mgr
+        .connect_pane(
+            "main",
+            "127.0.0.1".into(),
+            target.port,
+            target.user.clone(),
+            Auth::KeyFile {
+                path: target.user_key.clone(),
+                passphrase: None,
+            },
+            Some(JumpHopConfig {
+                host: "127.0.0.1".into(),
+                port: bastion_b.port,
+                username: bastion_b.user.clone(),
+                auth: Auth::KeyFile {
+                    path: bastion_b.user_key.clone(),
+                    passphrase: None,
+                },
+            }),
+            24,
+            80,
+            auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, prompts_b.clone()),
             None,
             sink_noop,
         )
         .await
-        .expect("connect for M5 edit test");
-
-    let remote_dir = sshd.dir.path().join("m5_edit_dir");
-    std::fs::create_dir_all(&remote_dir).unwrap();
-    let remote_file = remote_dir.join("config.toml");
-    std::fs::write(&remote_file, b"version = 1\n").unwrap();
-
-    let (_c, entries) = mgr
-        .sftp_list(
-            "main",
-            conn.pane_id,
-            conn.epoch,
-            &remote_dir.to_string_lossy(),
-        )
-        .await
-        .unwrap();
-    let entry = entries
-        .iter()
-        .find(|e| e.display_name == "config.toml")
-        .expect("config.toml listed");
-
-    let edit_root = state_dir.path().join("remote-edit");
-    let handle = mgr
-        .sftp_open_for_edit("main", conn.pane_id, conn.epoch, entry.entry_id, &edit_root)
-        .await
-        .expect("sftp_open_for_edit");
-
-    let local_copy = PathBuf::from(&handle.local_path);
-    assert_eq!(std::fs::read(&local_copy).unwrap(), b"version = 1\n");
-
-    // 1. Clean edit -> explicit save back succeeds
-    std::fs::write(&local_copy, b"version = 2\n").unwrap();
-    let saved = mgr
-        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
-        .await
-        .expect("clean save back");
-    assert!(saved.modified_changed);
-    assert_eq!(std::fs::read(&remote_file).unwrap(), b"version = 2\n");
-
-    // 2. Concurrent remote modification -> MUST block with REMOTE_MODIFIED_CONFLICT
-    std::fs::write(&remote_file, b"version = 99-from-teammate\n").unwrap();
-    std::fs::write(&local_copy, b"version = 3-local\n").unwrap();
-    let conflict_err = mgr
-        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
-        .await
-        .unwrap_err();
-    assert!(
-        conflict_err.contains("REMOTE_MODIFIED_CONFLICT"),
-        "expected conflict error, got: {conflict_err}"
-    );
-    // Remote file must remain untouched by the blocked save
+        .expect("connect via bastion B");
     assert_eq!(
-        std::fs::read(&remote_file).unwrap(),
-        b"version = 99-from-teammate\n"
+        prompts_b.load(Ordering::SeqCst),
+        2,
+        "target behind bastion B must have isolated TrustDomain from bastion A"
     );
-
-    // 3. Explicit force overwrite succeeds after user confirmation
-    let forced = mgr
-        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, true)
-        .await
-        .expect("explicit force overwrite");
-    assert!(forced.modified_changed);
-    assert_eq!(std::fs::read(&remote_file).unwrap(), b"version = 3-local\n");
-
-    // 4. Discard cleans up local staged copy
-    mgr.sftp_discard_edit("main", conn.pane_id, conn.epoch, handle.edit_id)
-        .expect("discard edit");
-    assert!(!local_copy.exists());
-
-    mgr.close_pane(Some("main"), conn.pane_id).await;
+    mgr.close_pane(Some("main"), conn_b.pane_id).await;
 }

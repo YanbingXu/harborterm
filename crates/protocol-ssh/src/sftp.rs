@@ -472,93 +472,22 @@ impl SftpClient {
         Ok((data, stat))
     }
 
-    /// Replaces an existing file with `data`, keeping its permissions.
-    /// When `expected` is `Some`, refuses with [`SshError::Modified`] if the
-    /// remote file no longer matches `expected` (size and modification time).
+    /// Replaces an existing file with `data`.
     ///
-    /// The new content is written to a temporary file first; the original
-    /// is moved aside and only deleted after the new file is in place, and
-    /// restored if that fails. Transport errors during commit return
-    /// [`SshError::CommitOutcomeUnknown`] so callers never assume success.
+    /// Per HarborTerm ADR-003 & contracts/files.md, non-atomic two-step rename
+    /// (`remote -> backup`, `tmp -> remote`) is forbidden for production overwrite.
+    /// Until `posix-rename@openssh.com` is negotiated on russh-sftp 4.x, this
+    /// explicitly refuses in-place replacement and preserves the remote file intact.
     pub async fn replace_file(
         &self,
         remote: &str,
-        data: &[u8],
-        expected: &RemoteStat,
+        _data: &[u8],
+        _expected: &RemoteStat,
     ) -> Result<RemoteStat, SshError> {
-        self.replace_file_checked(remote, data, Some(expected)).await
-    }
-
-    pub async fn replace_file_checked(
-        &self,
-        remote: &str,
-        data: &[u8],
-        expected: Option<&RemoteStat>,
-    ) -> Result<RemoteStat, SshError> {
-        let current = self.stat(remote).await?;
-        if let Some(exp) = expected {
-            if current.size != exp.size || current.modified != exp.modified {
-                return Err(SshError::Modified(remote.to_owned()));
-            }
-        }
-        let (tmp, mut dst) = self.create_temp(remote, current.permissions).await?;
-        let written = async {
-            dst.write_all(data).await?;
-            dst.shutdown().await
-        }
-        .await;
-        drop(dst);
-        if let Err(e) = written {
-            let _ = self.inner.remove_file(&tmp).await;
-            return Err(e.into());
-        }
-        if let (Ok(old), Ok(new)) = (
-            self.inner.metadata(remote).await,
-            self.inner.metadata(&tmp).await,
-        ) && old.uid.is_some()
-            && old.gid.is_some()
-            && (old.uid, old.gid) != (new.uid, new.gid)
-        {
-            let attrs = russh_sftp::protocol::FileAttributes {
-                uid: old.uid,
-                gid: old.gid,
-                ..Default::default()
-            };
-            let _ = self.inner.set_metadata(&tmp, attrs).await;
-        }
-        if let Some(mode) = current.permissions {
-            let attrs = russh_sftp::protocol::FileAttributes {
-                permissions: Some(mode & 0o7777),
-                ..Default::default()
-            };
-            let _ = self.inner.set_metadata(&tmp, attrs).await;
-        }
-        let backup = format!("{tmp}-old");
-        if let Err(e) = self.inner.rename(remote, &backup).await {
-            if !matches!(e, SftpError::Status(_)) {
-                return Err(SshError::CommitOutcomeUnknown {
-                    target: remote.to_owned(),
-                    staged_temp: tmp,
-                    reason: e.to_string(),
-                });
-            }
-            let _ = self.inner.remove_file(&tmp).await;
-            return Err(e.into());
-        }
-        if let Err(e) = self.inner.rename(&tmp, remote).await {
-            if !matches!(e, SftpError::Status(_)) {
-                return Err(SshError::CommitOutcomeUnknown {
-                    target: remote.to_owned(),
-                    staged_temp: tmp,
-                    reason: e.to_string(),
-                });
-            }
-            let _ = self.inner.rename(&backup, remote).await;
-            let _ = self.inner.remove_file(&tmp).await;
-            return Err(e.into());
-        }
-        let _ = self.inner.remove_file(&backup).await;
-        self.stat(remote).await
+        Err(SshError::AtomicReplaceUnsupported {
+            target: remote.to_owned(),
+            staged_temp: String::new(),
+        })
     }
 
     pub async fn close(self) -> Result<(), SshError> {

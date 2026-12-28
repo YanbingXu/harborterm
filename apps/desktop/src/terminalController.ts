@@ -7,6 +7,8 @@ import { ITheme, Terminal } from "@xterm/xterm";
 const FRAME_HEADER_LEN = 36;
 const STATS_THROTTLE_MS = 100;
 const MAX_OSC7_BYTES = 4096;
+const INPUT_CHUNK_BYTES = 32 * 1024;
+const MAX_ACK_RETRIES = 3;
 
 export type RendererMode = "default" | "webgl" | "fallback-default";
 export type PaneKind = "local" | "ssh";
@@ -27,15 +29,15 @@ const LIGHT_THEME: ITheme = {
   selectionBackground: "rgba(9, 105, 218, 0.22)",
 };
 
+/**
+ * P0-1: Only `profile_id` + optional ephemeral one-shot secrets are passed to Rust.
+ * Authoritative host/port/username/auth_method/key_path/jump_profile_id are derived
+ * strictly from backend SQLite ProfileStore.
+ */
 export interface SshConnectSpec {
-  profile_id?: string;
-  host: string;
-  port: number;
-  username: string;
-  auth_method: AuthMethodKind;
+  profile_id: string;
+  displayLabel: string;
   secret?: string;
-  key_path?: string;
-  jump_profile_id?: string;
   jump_secret?: string;
 }
 
@@ -101,6 +103,9 @@ interface ManagedPane {
   ackCommittedBytes: number;
   pendingAckOffset: number;
   ackInFlight: boolean;
+  ackFailures: number;
+  ackStopped: boolean;
+  ackRetryTimer: number | null;
   statsTimer: number | null;
   sshInfo?: PaneStats["sshInfo"];
   error?: string;
@@ -111,7 +116,6 @@ const textEncoder = new TextEncoder();
 
 export function parseOsc7Uri(raw: string): { host: string; path: string } | null {
   if (!raw || raw.length > MAX_OSC7_BYTES) return null;
-  // Reject control chars
   if (/[\x00-\x1f\x7f]/.test(raw)) return null;
   try {
     const url = new URL(raw);
@@ -230,7 +234,6 @@ export class TerminalController {
     term.open(container);
     fitAddon.fit();
 
-    // M4: Strictly validated OSC 7 current working directory listener (never executes commands)
     term.parser.registerOscHandler(7, (data: string) => {
       const parsed = parseOsc7Uri(data);
       if (parsed && !managed.disposed) {
@@ -272,6 +275,9 @@ export class TerminalController {
       ackCommittedBytes: 0,
       pendingAckOffset: 0,
       ackInFlight: false,
+      ackFailures: 0,
+      ackStopped: false,
+      ackRetryTimer: null,
       statsTimer: null,
       disposed: false,
     };
@@ -331,20 +337,17 @@ export class TerminalController {
           onFrame,
         });
       } else if (sshSpec) {
-        const viaNote = sshSpec.jump_profile_id ? ` (via jump ${sshSpec.jump_profile_id})` : "";
-        term.writeln(
-          `\x1b[36mConnecting to ${sshSpec.username}@${sshSpec.host}:${sshSpec.port}${viaNote}...\x1b[0m`
-        );
+        // Consume one-shot secrets immediately so they never linger in React state
+        const oneShotSecret = sshSpec.secret ?? null;
+        const oneShotJumpSecret = sshSpec.jump_secret ?? null;
+        delete sshSpec.secret;
+        delete sshSpec.jump_secret;
+
+        term.writeln(`\x1b[36mConnecting to ${sshSpec.displayLabel}...\x1b[0m`);
         const connected = await invoke<SshPaneConnected>("connect_ssh_pane", {
-          profileId: sshSpec.profile_id ?? null,
-          host: sshSpec.host,
-          port: sshSpec.port,
-          username: sshSpec.username,
-          authMethod: sshSpec.auth_method,
-          secret: sshSpec.secret ?? null,
-          keyPath: sshSpec.key_path ?? null,
-          jumpProfileId: sshSpec.jump_profile_id ?? null,
-          jumpSecret: sshSpec.jump_secret ?? null,
+          profileId: sshSpec.profile_id,
+          secret: oneShotSecret,
+          jumpSecret: oneShotJumpSecret,
           rows: term.rows || 24,
           cols: term.cols || 80,
           onFrame,
@@ -380,13 +383,26 @@ export class TerminalController {
     const writeCmd = managed.kind === "local" ? "write_local_input" : "write_ssh_input";
     managed.term.onData((data: string) => {
       if (managed.disposed || managed.backendPaneId === 0) return;
-      const bytes = Array.from(textEncoder.encode(data));
-      void invoke(writeCmd, {
-        paneId: managed.backendPaneId,
-        epoch: managed.epoch,
-        streamGeneration: managed.streamGeneration,
-        data: bytes,
-      });
+      const encoded = textEncoder.encode(data);
+      // Chunk large pastes so input never exceeds backend MAX_INPUT_BYTES (64 KiB)
+      void (async () => {
+        for (let off = 0; off < encoded.length; off += INPUT_CHUNK_BYTES) {
+          if (managed.disposed) return;
+          const slice = Array.from(encoded.subarray(off, off + INPUT_CHUNK_BYTES));
+          try {
+            await invoke(writeCmd, {
+              paneId: managed.backendPaneId,
+              epoch: managed.epoch,
+              streamGeneration: managed.streamGeneration,
+              data: slice,
+            });
+          } catch (err) {
+            managed.error = String(err);
+            this.scheduleStatsEmit(managed, true);
+            return;
+          }
+        }
+      })();
     });
 
     const ro = new ResizeObserver(() => {
@@ -401,6 +417,7 @@ export class TerminalController {
   private flushAck(managed: ManagedPane): void {
     if (
       managed.disposed ||
+      managed.ackStopped ||
       managed.backendPaneId === 0 ||
       managed.ackInFlight ||
       managed.pendingAckOffset <= managed.ackCommittedBytes
@@ -418,14 +435,37 @@ export class TerminalController {
     })
       .then((metrics) => {
         if (managed.disposed) return;
+        managed.ackFailures = 0;
         managed.ackCommittedBytes = metrics.ack_committed_bytes;
         this.scheduleStatsEmit(managed, false);
-      })
-      .catch(() => {})
-      .finally(() => {
         managed.ackInFlight = false;
-        if (!managed.disposed && managed.pendingAckOffset > managed.ackCommittedBytes) {
+        if (managed.pendingAckOffset > managed.ackCommittedBytes) {
           this.flushAck(managed);
+        }
+      })
+      .catch((err) => {
+        managed.ackInFlight = false;
+        if (managed.disposed) return;
+        const msg = String(err);
+        managed.ackFailures += 1;
+        // Stop immediately on terminal/stale pane errors or after MAX_ACK_RETRIES
+        if (
+          msg.includes("not found") ||
+          msg.includes("STALE_") ||
+          managed.ackFailures >= MAX_ACK_RETRIES
+        ) {
+          managed.ackStopped = true;
+          return;
+        }
+        // Exponential backoff instead of immediate tight-loop recursion
+        if (managed.ackRetryTimer === null) {
+          const delayMs = 200 * managed.ackFailures;
+          managed.ackRetryTimer = window.setTimeout(() => {
+            managed.ackRetryTimer = null;
+            if (!managed.disposed && !managed.ackStopped) {
+              this.flushAck(managed);
+            }
+          }, delayMs);
         }
       });
   }
@@ -474,10 +514,15 @@ export class TerminalController {
     const pane = this.panes.get(uiPaneId);
     if (!pane) return;
     pane.disposed = true;
+    pane.ackStopped = true;
     this.panes.delete(uiPaneId);
     if (pane.statsTimer !== null) {
       window.clearTimeout(pane.statsTimer);
       pane.statsTimer = null;
+    }
+    if (pane.ackRetryTimer !== null) {
+      window.clearTimeout(pane.ackRetryTimer);
+      pane.ackRetryTimer = null;
     }
     pane.resizeObserver?.disconnect();
     pane.webglAddon?.dispose();

@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AuthMethodKind,
@@ -91,20 +90,56 @@ interface TransferProgressEvent {
   done: boolean;
 }
 
-interface RemoteEditHandle {
-  edit_id: number;
-  pane_id: number;
-  epoch: number;
-  display_name: string;
-  remote_path: string;
-  local_path: string;
-  initial_sha256: string;
+interface LocalFileGrant {
+  grant_id: string;
+  file_name: string;
 }
 
-interface SaveEditResult {
-  bytes_written: number;
-  new_sha256: string;
-  modified_changed: boolean;
+interface SftpPaneState {
+  path: string;
+  pathInput: string;
+  entries: RemoteEntry[];
+  error: string | null;
+  loading: boolean;
+  follow: boolean;
+  followStatus: string;
+  initialized: boolean;
+}
+
+const DEFAULT_SFTP_STATE: SftpPaneState = {
+  path: "/",
+  pathInput: "/",
+  entries: [],
+  error: null,
+  loading: false,
+  follow: true,
+  followStatus: "OSC 7 Ready",
+  initialized: false,
+};
+
+function sftpKeyOf(paneId: number, epoch: number): string {
+  return `${paneId}:${epoch}`;
+}
+
+/**
+ * P1-2: Strict OSC 7 host verification — reject mismatched remote hosts so nested SSH
+ * sessions cannot navigate the outer server's SFTP sidebar to an unintended path.
+ */
+function osc7HostMatches(oscHost: string, connectedHost: string): boolean {
+  const oh = oscHost.trim().toLowerCase();
+  const ch = connectedHost.trim().toLowerCase();
+  if (!oh) return true; // Empty hostname in file:///path refers to current shell host
+  if (oh === ch) return true;
+  if (oh === "localhost" && (ch === "127.0.0.1" || ch === "::1" || ch === "localhost")) {
+    return true;
+  }
+  // Allow short hostname match against FQDN (e.g. "prod01" == "prod01.corp.internal")
+  const chShort = ch.split(".")[0];
+  const ohShort = oh.split(".")[0];
+  if (chShort && ohShort && chShort === ohShort && !/^\d+$/.test(chShort)) {
+    return true;
+  }
+  return false;
 }
 
 let seq = 1;
@@ -340,7 +375,7 @@ export function App() {
   const [draftKeyPath, setDraftKeyPath] = useState("");
   const [draftJumpId, setDraftJumpId] = useState("");
 
-  // Password / Passphrase connect modal (supports target + optional jump secret + macOS Keychain)
+  // Password / Passphrase connect modal (supports target + jump + optional macOS Keychain)
   const [connectPromptProfile, setConnectPromptProfile] = useState<SshProfile | null>(null);
   const [connectPromptMode, setConnectPromptMode] = useState<"tab" | "split">("tab");
   const [connectSecret, setConnectSecret] = useState("");
@@ -352,19 +387,13 @@ export function App() {
   const [kbdChallenge, setKbdChallenge] = useState<KbdChallenge | null>(null);
   const [kbdAnswers, setKbdAnswers] = useState<string[]>([]);
 
-  // SFTP inline modal (mkdir / rename / delete confirmation) & M5 Remote Edit sessions
+  // P0-3: SFTP modal freezes full connection & entry identity at open time
   const [sftpAction, setSftpAction] = useState<
-    | { kind: "mkdir"; value: string }
-    | { kind: "rename"; entry: RemoteEntry; value: string }
-    | { kind: "delete"; entry: RemoteEntry }
+    | { kind: "mkdir"; paneId: number; epoch: number; remoteDir: string; host: string; value: string }
+    | { kind: "rename"; paneId: number; epoch: number; remoteDir: string; host: string; entry: RemoteEntry; value: string }
+    | { kind: "delete"; paneId: number; epoch: number; remoteDir: string; host: string; entry: RemoteEntry }
     | null
   >(null);
-  const [activeEdits, setActiveEdits] = useState<RemoteEditHandle[]>([]);
-  const [editNotice, setEditNotice] = useState<string | null>(null);
-  const [editConflict, setEditConflict] = useState<{
-    handle: RemoteEditHandle;
-    message: string;
-  } | null>(null);
 
   // M3: Terminal Find bar & Multi-line Paste Guard
   const [findOpen, setFindOpen] = useState(false);
@@ -373,15 +402,10 @@ export function App() {
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingPasteText, setPendingPasteText] = useState<string | null>(null);
 
-  // M4: Linked SFTP state + OSC 7 auto-follow + Drag & Drop
-  const [sftpPath, setSftpPath] = useState("/");
-  const [sftpPathInput, setSftpPathInput] = useState("/");
-  const [sftpEntries, setSftpEntries] = useState<RemoteEntry[]>([]);
-  const [sftpError, setSftpError] = useState<string | null>(null);
-  const [sftpLoading, setSftpLoading] = useState(false);
+  // P0-3: Per-(paneId, epoch) isolated SFTP state + latest request sequence per pane
+  const [sftpByPane, setSftpByPane] = useState<Record<string, SftpPaneState>>({});
+  const sftpSeqByPaneRef = useRef<Record<string, number>>({});
   const [transfer, setTransfer] = useState<TransferProgressEvent | null>(null);
-  const [sftpFollow, setSftpFollow] = useState(true);
-  const [followStatus, setFollowStatus] = useState("OSC 7 Ready");
   const [dragHovering, setDragHovering] = useState(false);
 
   const osc7CallbackRef = useRef<(uiPaneId: string, host: string, path: string) => void>(() => {});
@@ -414,6 +438,23 @@ export function App() {
   const activeStats = activePaneId ? statsMap[activePaneId] : undefined;
   const activeRenderer = activeStats?.rendererMode ?? controller.getRendererMode(activePaneId);
   const activeSsh = activeStats?.sshInfo;
+  const activeSftpKey =
+    activeStats?.kind === "ssh" && activeStats.backendPaneId > 0
+      ? sftpKeyOf(activeStats.backendPaneId, activeStats.epoch)
+      : null;
+  const activeSftpState: SftpPaneState = activeSftpKey
+    ? (sftpByPane[activeSftpKey] ?? DEFAULT_SFTP_STATE)
+    : DEFAULT_SFTP_STATE;
+
+  const updateSftpState = useCallback(
+    (key: string, updater: (prev: SftpPaneState) => SftpPaneState) => {
+      setSftpByPane((prev) => ({
+        ...prev,
+        [key]: updater(prev[key] ?? DEFAULT_SFTP_STATE),
+      }));
+    },
+    []
+  );
 
   // Apply Light/Dark theme to root & xterm
   useEffect(() => {
@@ -453,54 +494,96 @@ export function App() {
     };
   }, []);
 
+  // P0-3: Per-(paneId, epoch) SFTP listing with monotonic sequence guard discarding stale responses
   const loadSftpDir = useCallback(
-    async (backendPaneId: number, epoch: number, dir: string, silentError = false) => {
-      setSftpLoading(true);
-      if (!silentError) setSftpError(null);
+    async (
+      backendPaneId: number,
+      epoch: number,
+      dir: string,
+      options?: { silentError?: boolean; pauseFollow?: boolean }
+    ) => {
+      const key = sftpKeyOf(backendPaneId, epoch);
+      const reqSeq = (sftpSeqByPaneRef.current[key] ?? 0) + 1;
+      sftpSeqByPaneRef.current[key] = reqSeq;
+
+      updateSftpState(key, (prev) => ({
+        ...prev,
+        loading: true,
+        error: options?.silentError ? prev.error : null,
+        follow: options?.pauseFollow ? false : prev.follow,
+        followStatus: options?.pauseFollow ? "Paused (manual)" : prev.followStatus,
+      }));
+
       try {
         const res = await invoke<{ canonical_dir: string; entries: RemoteEntry[] }>("sftp_list", {
           paneId: backendPaneId,
           epoch,
           remoteDir: dir,
         });
-        setSftpPath(res.canonical_dir);
-        setSftpPathInput(res.canonical_dir);
-        setSftpEntries(res.entries);
+        if (sftpSeqByPaneRef.current[key] !== reqSeq) {
+          return false; // Discard stale out-of-order response
+        }
+        updateSftpState(key, (prev) => ({
+          ...prev,
+          path: res.canonical_dir,
+          pathInput: res.canonical_dir,
+          entries: res.entries,
+          loading: false,
+          error: null,
+          initialized: true,
+        }));
         return true;
       } catch (e) {
-        if (!silentError) setSftpError(String(e));
+        if (sftpSeqByPaneRef.current[key] !== reqSeq) {
+          return false;
+        }
+        updateSftpState(key, (prev) => ({
+          ...prev,
+          loading: false,
+          error: options?.silentError ? prev.error : String(e),
+        }));
         return false;
-      } finally {
-        setSftpLoading(false);
       }
     },
-    []
+    [updateSftpState]
   );
 
-  // M4: Safe OSC 7 directory auto-follow (never opens new connections or executes commands)
-  osc7CallbackRef.current = (uiPaneId: string, _oscHost: string, oscPath: string) => {
-    if (uiPaneId !== activePaneId) return;
-    if (!sftpFollow) {
-      setFollowStatus("Paused (manual)");
+  // P1-2: Strict OSC 7 host verification & per-pane isolation
+  osc7CallbackRef.current = (uiPaneId: string, oscHost: string, oscPath: string) => {
+    const st = statsMap[uiPaneId];
+    if (!st || st.kind !== "ssh" || st.backendPaneId <= 0 || !st.sshInfo?.sftpReady) return;
+    const key = sftpKeyOf(st.backendPaneId, st.epoch);
+    const paneSftp = sftpByPane[key] ?? DEFAULT_SFTP_STATE;
+    if (!paneSftp.follow) return;
+
+    if (!osc7HostMatches(oscHost, st.sshInfo.host)) {
+      updateSftpState(key, (prev) => ({
+        ...prev,
+        followStatus: `Ignored (host mismatch: ${oscHost})`,
+      }));
       return;
     }
-    if (!activeStats || activeStats.kind !== "ssh" || !activeSsh?.sftpReady) return;
-    if (oscPath === sftpPath) return;
-    void loadSftpDir(activeStats.backendPaneId, activeStats.epoch, oscPath, true).then((ok) => {
-      setFollowStatus(ok ? `OSC 7: ${oscPath}` : `OSC 7 ignored (unreadable)`);
+    if (oscPath === paneSftp.path) return;
+    void loadSftpDir(st.backendPaneId, st.epoch, oscPath, { silentError: true }).then((ok) => {
+      updateSftpState(key, (prev) => ({
+        ...prev,
+        followStatus: ok ? `OSC 7: ${oscPath}` : "OSC 7 ignored (unreadable)",
+      }));
     });
   };
 
-  // Auto-sync SFTP sidebar when focusing a connected SSH pane
+  // Initialize SFTP directory once per (backendPaneId, epoch) when focusing a connected SSH pane
   useEffect(() => {
     if (activeStats?.kind === "ssh" && activeStats.backendPaneId > 0 && activeSsh?.sftpReady) {
       setSidebarMode("sftp");
-      setFollowStatus(sftpFollow ? "OSC 7 Ready" : "Paused (manual)");
-      void loadSftpDir(
-        activeStats.backendPaneId,
-        activeStats.epoch,
-        activeSsh.initialRemoteDir || "."
-      );
+      const key = sftpKeyOf(activeStats.backendPaneId, activeStats.epoch);
+      if (!sftpByPane[key]?.initialized && !sftpByPane[key]?.loading) {
+        void loadSftpDir(
+          activeStats.backendPaneId,
+          activeStats.epoch,
+          activeSsh.initialRemoteDir || "."
+        );
+      }
     }
   }, [
     activeStats?.kind,
@@ -508,11 +591,11 @@ export function App() {
     activeStats?.epoch,
     activeSsh?.sftpReady,
     activeSsh?.initialRemoteDir,
+    sftpByPane,
     loadSftpDir,
-    sftpFollow,
   ]);
 
-  // M4: Finder native drag-and-drop upload with explicit host:dir target banner
+  // P0-2: Native Finder drag-and-drop via backend-issued one-shot grants (zero arbitrary path IPC)
   const uploadTargetRef = useRef<{
     ready: boolean;
     paneId: number;
@@ -520,52 +603,44 @@ export function App() {
     remoteDir: string;
   }>({ ready: false, paneId: 0, epoch: 0, remoteDir: "/" });
   uploadTargetRef.current = {
-    ready: Boolean(activeStats?.kind === "ssh" && activeSsh?.sftpReady && activeStats.backendPaneId > 0),
+    ready: Boolean(
+      activeStats?.kind === "ssh" && activeSsh?.sftpReady && activeStats.backendPaneId > 0
+    ),
     paneId: activeStats?.backendPaneId ?? 0,
     epoch: activeStats?.epoch ?? 0,
-    remoteDir: sftpPath,
+    remoteDir: activeSftpState.path,
   };
 
   useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    void getCurrentWebview()
-      .onDragDropEvent(async (event) => {
-        const payload = event.payload;
-        if (payload.type === "enter" || payload.type === "over") {
-          if (uploadTargetRef.current.ready) setDragHovering(true);
-        } else if (payload.type === "leave") {
-          setDragHovering(false);
-        } else if (payload.type === "drop") {
-          setDragHovering(false);
-          const target = uploadTargetRef.current;
-          if (!target.ready || payload.paths.length === 0) return;
-          setSftpError(null);
-          for (const localPath of payload.paths) {
-            try {
-              await invoke("sftp_upload", {
-                paneId: target.paneId,
-                epoch: target.epoch,
-                localPath,
-                remoteDir: target.remoteDir,
-              });
-            } catch (e) {
-              setSftpError(`Upload failed: ${String(e)}`);
-              break;
-            }
-          }
-          await loadSftpDir(target.paneId, target.epoch, target.remoteDir);
+    const unlistenHover = listen<boolean>("harborterm://native-drop-hover", (ev) => {
+      setDragHovering(ev.payload && uploadTargetRef.current.ready);
+    });
+    const unlistenGrants = listen<LocalFileGrant[]>("harborterm://native-drop-grants", async (ev) => {
+      setDragHovering(false);
+      const target = uploadTargetRef.current;
+      if (!target.ready || ev.payload.length === 0) return;
+      const key = sftpKeyOf(target.paneId, target.epoch);
+      updateSftpState(key, (prev) => ({ ...prev, error: null }));
+      for (const grant of ev.payload) {
+        try {
+          await invoke("sftp_upload", {
+            paneId: target.paneId,
+            epoch: target.epoch,
+            grantId: grant.grant_id,
+            remoteDir: target.remoteDir,
+          });
+        } catch (e) {
+          updateSftpState(key, (prev) => ({ ...prev, error: `Upload failed: ${String(e)}` }));
+          break;
         }
-      })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      });
+      }
+      await loadSftpDir(target.paneId, target.epoch, target.remoteDir);
+    });
     return () => {
-      cancelled = true;
-      unlisten?.();
+      void unlistenHover.then((f) => f());
+      void unlistenGrants.then((f) => f());
     };
-  }, [loadSftpDir]);
+  }, [loadSftpDir, updateSftpState]);
 
   const createLocalTab = useCallback(() => {
     const tabId = nextId("tab");
@@ -591,13 +666,8 @@ export function App() {
     const title = profile.name || `${profile.username}@${profile.host}`;
     const spec: SshConnectSpec = {
       profile_id: profile.id,
-      host: profile.host,
-      port: profile.port,
-      username: profile.username,
-      auth_method: profile.auth_method,
-      key_path: profile.key_path ?? undefined,
+      displayLabel: `${profile.username}@${profile.host}:${profile.port}`,
       secret,
-      jump_profile_id: profile.jump_profile_id ?? undefined,
       jump_secret: jumpSecret,
     };
     setTabs((prev) => [
@@ -619,13 +689,8 @@ export function App() {
       const title = profile.name || `${profile.username}@${profile.host}`;
       const spec: SshConnectSpec = {
         profile_id: profile.id,
-        host: profile.host,
-        port: profile.port,
-        username: profile.username,
-        auth_method: profile.auth_method,
-        key_path: profile.key_path ?? undefined,
+        displayLabel: `${profile.username}@${profile.host}:${profile.port}`,
         secret,
-        jump_profile_id: profile.jump_profile_id ?? undefined,
         jump_secret: jumpSecret,
       };
       const newPane: PaneDescriptor = { id: paneId, title, kind: "ssh", sshSpec: spec };
@@ -678,12 +743,21 @@ export function App() {
       if (idx === -1) return;
       const tab = tabs[idx];
 
+      const closingStats = statsMap[paneToClose];
       controller.disposePane(paneToClose);
       setStatsMap((prev) => {
         const next = { ...prev };
         delete next[paneToClose];
         return next;
       });
+      if (closingStats && closingStats.backendPaneId > 0) {
+        const key = sftpKeyOf(closingStats.backendPaneId, closingStats.epoch);
+        setSftpByPane((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
 
       const remainingRoot = removePaneFromTree(tab.root, paneToClose);
       if (remainingRoot) {
@@ -715,7 +789,7 @@ export function App() {
       setTabs(nextTabs);
       setActiveTabId(fallbackTab.id);
     },
-    [controller, tabs]
+    [controller, statsMap, tabs]
   );
 
   const closeActivePane = useCallback(() => {
@@ -773,7 +847,6 @@ export function App() {
     };
   }, []);
 
-  // Global shortcuts (Cmd+\, Cmd+F, Cmd+1..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -802,7 +875,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [closeFindBar, findOpen, openFindBar, tabs]);
 
-  // M3: Multi-line paste safety confirmation for terminal targets
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -873,38 +945,51 @@ export function App() {
     if (typeof selected === "string") setDraftKeyPath(selected);
   };
 
+  // P0-2 & P0-3: Upload via backend-authorized grant + frozen (paneId, epoch, remoteDir)
   const handleUploadFile = async () => {
-    if (!activeStats || activeStats.kind !== "ssh") return;
-    const selected = await openDialog({ multiple: false, directory: false });
-    if (typeof selected !== "string") return;
-    setSftpError(null);
+    if (!activeStats || activeStats.kind !== "ssh" || activeStats.backendPaneId <= 0) return;
+    const frozenPaneId = activeStats.backendPaneId;
+    const frozenEpoch = activeStats.epoch;
+    const frozenDir = activeSftpState.path;
+    const key = sftpKeyOf(frozenPaneId, frozenEpoch);
+
+    const grant = await invoke<LocalFileGrant | null>("pick_upload_file");
+    if (!grant) return;
+    updateSftpState(key, (prev) => ({ ...prev, error: null }));
     try {
       await invoke("sftp_upload", {
-        paneId: activeStats.backendPaneId,
-        epoch: activeStats.epoch,
-        localPath: selected,
-        remoteDir: sftpPath,
+        paneId: frozenPaneId,
+        epoch: frozenEpoch,
+        grantId: grant.grant_id,
+        remoteDir: frozenDir,
       });
-      await loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath);
+      await loadSftpDir(frozenPaneId, frozenEpoch, frozenDir);
     } catch (e) {
-      setSftpError(String(e));
+      updateSftpState(key, (prev) => ({ ...prev, error: String(e) }));
     }
   };
 
+  // P0-2 & P0-3: Download via backend-authorized grant + frozen (paneId, epoch, entryId)
   const handleDownloadEntry = async (entry: RemoteEntry) => {
-    if (!activeStats || activeStats.kind !== "ssh") return;
-    const targetPath = await saveDialog({ defaultPath: entry.display_name });
-    if (!targetPath) return;
-    setSftpError(null);
+    if (!activeStats || activeStats.kind !== "ssh" || activeStats.backendPaneId <= 0) return;
+    const frozenPaneId = activeStats.backendPaneId;
+    const frozenEpoch = activeStats.epoch;
+    const key = sftpKeyOf(frozenPaneId, frozenEpoch);
+
+    const grant = await invoke<LocalFileGrant | null>("pick_download_path", {
+      defaultName: entry.display_name,
+    });
+    if (!grant) return;
+    updateSftpState(key, (prev) => ({ ...prev, error: null }));
     try {
       await invoke("sftp_download", {
-        paneId: activeStats.backendPaneId,
-        epoch: activeStats.epoch,
+        paneId: frozenPaneId,
+        epoch: frozenEpoch,
         entryId: entry.entry_id,
-        localPath: targetPath,
+        grantId: grant.grant_id,
       });
     } catch (e) {
-      setSftpError(String(e));
+      updateSftpState(key, (prev) => ({ ...prev, error: String(e) }));
     }
   };
 
@@ -924,96 +1009,43 @@ export function App() {
     await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans });
   };
 
-  const handleOpenForEdit = async (entry: RemoteEntry) => {
-    if (!activeStats || activeStats.kind !== "ssh") return;
-    setSftpError(null);
-    setEditNotice(null);
-    try {
-      const handle = await invoke<RemoteEditHandle>("sftp_open_for_edit", {
-        paneId: activeStats.backendPaneId,
-        epoch: activeStats.epoch,
-        entryId: entry.entry_id,
-      });
-      setActiveEdits((prev) => [...prev, handle]);
-      setEditNotice(`Opened ${handle.display_name} in local editor. Click "Save Back" when done.`);
-    } catch (e) {
-      setSftpError(String(e));
-    }
-  };
-
-  const handleSaveEdit = async (handle: RemoteEditHandle, forceOverwrite = false) => {
-    setSftpError(null);
-    setEditNotice(null);
-    try {
-      const res = await invoke<SaveEditResult>("sftp_save_edited", {
-        paneId: handle.pane_id,
-        epoch: handle.epoch,
-        editId: handle.edit_id,
-        forceOverwrite,
-      });
-      if (!res.modified_changed) {
-        setEditNotice(`No local changes detected in ${handle.display_name}.`);
-      } else {
-        setEditNotice(`Saved ${handle.display_name} (${formatBytes(res.bytes_written)}) safely.`);
-        if (activeStats && activeStats.backendPaneId === handle.pane_id) {
-          await loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath);
-        }
-      }
-    } catch (e) {
-      const msg = String(e);
-      if (!forceOverwrite && msg.includes("REMOTE_MODIFIED_CONFLICT")) {
-        setEditConflict({ handle, message: msg });
-      } else {
-        setSftpError(msg);
-      }
-    }
-  };
-
-  const handleDiscardEdit = async (handle: RemoteEditHandle) => {
-    setActiveEdits((prev) => prev.filter((e) => e.edit_id !== handle.edit_id));
-    await invoke("sftp_discard_edit", {
-      paneId: handle.pane_id,
-      epoch: handle.epoch,
-      editId: handle.edit_id,
-    }).catch(() => {});
-  };
-
+  // P0-3: Execute mkdir/rename/delete strictly against the frozen (paneId, epoch, remoteDir)
   const handleConfirmSftpAction = async () => {
-    if (!sftpAction || !activeStats || activeStats.kind !== "ssh") return;
+    if (!sftpAction) return;
     const action = sftpAction;
     setSftpAction(null);
-    setSftpError(null);
+    const key = sftpKeyOf(action.paneId, action.epoch);
+    updateSftpState(key, (prev) => ({ ...prev, error: null }));
     try {
       if (action.kind === "mkdir") {
         await invoke("sftp_mkdir", {
-          paneId: activeStats.backendPaneId,
-          epoch: activeStats.epoch,
-          remoteDir: sftpPath,
+          paneId: action.paneId,
+          epoch: action.epoch,
+          remoteDir: action.remoteDir,
           name: action.value,
         });
       } else if (action.kind === "rename") {
         await invoke("sftp_rename", {
-          paneId: activeStats.backendPaneId,
-          epoch: activeStats.epoch,
+          paneId: action.paneId,
+          epoch: action.epoch,
           entryId: action.entry.entry_id,
           newName: action.value,
         });
       } else if (action.kind === "delete") {
         await invoke("sftp_delete", {
-          paneId: activeStats.backendPaneId,
-          epoch: activeStats.epoch,
+          paneId: action.paneId,
+          epoch: action.epoch,
           entryId: action.entry.entry_id,
         });
       }
-      await loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath);
+      await loadSftpDir(action.paneId, action.epoch, action.remoteDir);
     } catch (e) {
-      setSftpError(String(e));
+      updateSftpState(key, (prev) => ({ ...prev, error: String(e) }));
     }
   };
 
   const handleReconnectActiveSsh = useCallback(() => {
-    if (!activeTab || !activePaneId || !activeSsh) return;
-    // Replace the active SSH pane with a fresh pane ID carrying the same connection spec
+    if (!activeTab || !activePaneId) return;
     const findPane = (node: SplitNode): PaneDescriptor | null => {
       if (node.type === "pane") return node.pane.id === activePaneId ? node.pane : null;
       return findPane(node.first) ?? findPane(node.second);
@@ -1022,7 +1054,14 @@ export function App() {
     if (!current || current.kind !== "ssh" || !current.sshSpec) return;
 
     const freshId = nextId("pane");
-    const freshPane: PaneDescriptor = { ...current, id: freshId };
+    const freshPane: PaneDescriptor = {
+      ...current,
+      id: freshId,
+      sshSpec: {
+        profile_id: current.sshSpec.profile_id,
+        displayLabel: current.sshSpec.displayLabel,
+      },
+    };
     const replaceNode = (node: SplitNode): SplitNode => {
       if (node.type === "pane") {
         return node.pane.id === activePaneId ? { type: "pane", pane: freshPane } : node;
@@ -1041,7 +1080,7 @@ export function App() {
         t.id === activeTab.id ? { ...t, root: replaceNode(t.root), activePaneId: freshId } : t
       )
     );
-  }, [activePaneId, activeSsh, activeTab, controller]);
+  }, [activePaneId, activeTab, controller]);
 
   const profileById = useMemo(() => {
     const m = new Map<string, SshProfile>();
@@ -1079,21 +1118,26 @@ export function App() {
     return sections;
   }, [filteredProfiles]);
 
-  const triggerProfileConnect = async (p: SshProfile, mode: "tab" | "split" = "tab") => {
+  const triggerProfileConnect = async (
+    p: SshProfile,
+    mode: "tab" | "split" = "tab",
+    forceSecretPrompt = false
+  ) => {
     const jumpProfile = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
     let targetHasSaved = false;
     let jumpHasSaved = false;
-    if (p.auth_method === "password") {
+    if (p.auth_method === "password" || p.auth_method === "key_file") {
       targetHasSaved = await invoke<boolean>("has_profile_secret", { profileId: p.id }).catch(
         () => false
       );
     }
-    if (jumpProfile?.auth_method === "password") {
+    if (jumpProfile && (jumpProfile.auth_method === "password" || jumpProfile.auth_method === "key_file")) {
       jumpHasSaved = await invoke<boolean>("has_profile_secret", {
         profileId: jumpProfile.id,
       }).catch(() => false);
     }
     const needsSecret =
+      forceSecretPrompt ||
       (p.auth_method === "password" && !targetHasSaved) ||
       (jumpProfile?.auth_method === "password" && !jumpHasSaved);
     if (needsSecret) {
@@ -1361,6 +1405,15 @@ export function App() {
                                       {p.username}@{p.host}:{p.port}
                                     </div>
                                   </button>
+                                  {(p.auth_method === "key_file" || p.auth_method === "password") && (
+                                    <button
+                                      className="icon-btn"
+                                      title="Connect with Password / Key Passphrase"
+                                      onClick={() => void triggerProfileConnect(p, "tab", true)}
+                                    >
+                                      🔑
+                                    </button>
+                                  )}
                                   <button
                                     className="icon-btn"
                                     title="Open in Split Pane"
@@ -1389,7 +1442,7 @@ export function App() {
               </div>
             ) : (
               <div className="sidebar-panel">
-                {activeStats?.kind === "ssh" && activeSsh ? (
+                {activeStats?.kind === "ssh" && activeSsh && activeSftpKey ? (
                   <>
                     <div className="sftp-banner">
                       <div className="sftp-host">
@@ -1401,14 +1454,17 @@ export function App() {
                       <div className="sftp-follow-row">
                         {activeSsh.sftpReady && (
                           <button
-                            className={`tb-btn ${sftpFollow ? "btn-active" : ""}`}
+                            className={`tb-btn ${activeSftpState.follow ? "btn-active" : ""}`}
                             onClick={() => {
-                              const next = !sftpFollow;
-                              setSftpFollow(next);
-                              setFollowStatus(next ? "OSC 7 Ready" : "Paused (manual)");
+                              const next = !activeSftpState.follow;
+                              updateSftpState(activeSftpKey, (prev) => ({
+                                ...prev,
+                                follow: next,
+                                followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
+                              }));
                             }}
                           >
-                            Follow: {sftpFollow ? "ON" : "OFF"}
+                            Follow: {activeSftpState.follow ? "ON" : "OFF"}
                           </button>
                         )}
                         <button
@@ -1420,8 +1476,12 @@ export function App() {
                         </button>
                       </div>
                       {activeSsh.sftpReady && (
-                        <div className="follow-status" style={{ marginTop: 4 }} title={followStatus}>
-                          {followStatus}
+                        <div
+                          className="follow-status"
+                          style={{ marginTop: 4 }}
+                          title={activeSftpState.followStatus}
+                        >
+                          {activeSftpState.followStatus}
                         </div>
                       )}
                     </div>
@@ -1436,7 +1496,8 @@ export function App() {
                               void loadSftpDir(
                                 activeStats.backendPaneId,
                                 activeStats.epoch,
-                                parentDir(sftpPath)
+                                parentDir(activeSftpState.path),
+                                { pauseFollow: true }
                               )
                             }
                           >
@@ -1444,14 +1505,21 @@ export function App() {
                           </button>
                           <input
                             className="input-sm"
-                            value={sftpPathInput}
-                            onChange={(e) => setSftpPathInput(e.target.value)}
+                            value={activeSftpState.pathInput}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              updateSftpState(activeSftpKey, (prev) => ({
+                                ...prev,
+                                pathInput: val,
+                              }));
+                            }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
                                 void loadSftpDir(
                                   activeStats.backendPaneId,
                                   activeStats.epoch,
-                                  sftpPathInput
+                                  activeSftpState.pathInput,
+                                  { pauseFollow: true }
                                 );
                               }
                             }}
@@ -1460,7 +1528,11 @@ export function App() {
                             className="tb-btn"
                             title="Refresh"
                             onClick={() =>
-                              void loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath)
+                              void loadSftpDir(
+                                activeStats.backendPaneId,
+                                activeStats.epoch,
+                                activeSftpState.path
+                              )
                             }
                           >
                             ↻
@@ -1468,13 +1540,22 @@ export function App() {
                         </div>
 
                         <div className="panel-toolbar">
-                          <button className="tb-btn btn-primary" onClick={handleUploadFile}>
+                          <button className="tb-btn btn-primary" onClick={() => void handleUploadFile()}>
                             Upload
                           </button>
                           <button
                             className="tb-btn"
                             title="Create remote directory"
-                            onClick={() => setSftpAction({ kind: "mkdir", value: "" })}
+                            onClick={() =>
+                              setSftpAction({
+                                kind: "mkdir",
+                                paneId: activeStats.backendPaneId,
+                                epoch: activeStats.epoch,
+                                remoteDir: activeSftpState.path,
+                                host: activeSsh.host,
+                                value: "",
+                              })
+                            }
                           >
                             + Folder
                           </button>
@@ -1490,66 +1571,33 @@ export function App() {
                           )}
                         </div>
 
-                        {transfer && (
+                        {transfer && transfer.pane_id === activeStats.backendPaneId && (
                           <div className="transfer-bar">
                             {transfer.direction}: {transfer.file_name} ({formatBytes(transfer.bytes_transferred)})
                           </div>
                         )}
-                        {editNotice && (
-                          <div className="info-banner">
-                            <span>{editNotice}</span>
-                            <button className="icon-btn" onClick={() => setEditNotice(null)}>
-                              ×
-                            </button>
-                          </div>
+                        {activeSftpState.error && (
+                          <div className="error-box">{activeSftpState.error}</div>
                         )}
-                        {activeEdits
-                          .filter(
-                            (ed) =>
-                              ed.pane_id === activeStats.backendPaneId &&
-                              ed.epoch === activeStats.epoch
-                          )
-                          .map((ed) => (
-                            <div key={ed.edit_id} className="info-banner">
-                              <span style={{ wordBreak: "break-all" }}>
-                                Editing: <strong>{ed.display_name}</strong>
-                              </span>
-                              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                                <button
-                                  className="tb-btn btn-primary"
-                                  onClick={() => void handleSaveEdit(ed, false)}
-                                >
-                                  Save Back
-                                </button>
-                                <button
-                                  className="icon-btn"
-                                  title="Discard local copy"
-                                  onClick={() => void handleDiscardEdit(ed)}
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        {sftpError && <div className="error-box">{sftpError}</div>}
 
                         <div className="list-scroll">
-                          {sftpLoading ? (
+                          {activeSftpState.loading ? (
                             <div className="empty-hint">Loading directory...</div>
                           ) : (
-                            sftpEntries.map((entry) => (
+                            activeSftpState.entries.map((entry) => (
                               <div key={entry.entry_id} className="file-row">
                                 <button
                                   className="file-main"
                                   onClick={() => {
                                     if (entry.kind === "dir") {
-                                      const next = sftpPath.endsWith("/")
-                                        ? `${sftpPath}${entry.display_name}`
-                                        : `${sftpPath}/${entry.display_name}`;
+                                      const next = activeSftpState.path.endsWith("/")
+                                        ? `${activeSftpState.path}${entry.display_name}`
+                                        : `${activeSftpState.path}/${entry.display_name}`;
                                       void loadSftpDir(
                                         activeStats.backendPaneId,
                                         activeStats.epoch,
-                                        next
+                                        next,
+                                        { pauseFollow: true }
                                       );
                                     }
                                   }}
@@ -1561,22 +1609,13 @@ export function App() {
                                   </span>
                                 </button>
                                 {entry.kind !== "dir" && (
-                                  <>
-                                    <button
-                                      className="icon-btn"
-                                      title="Edit in Local Editor (M5)"
-                                      onClick={() => void handleOpenForEdit(entry)}
-                                    >
-                                      📝
-                                    </button>
-                                    <button
-                                      className="icon-btn"
-                                      title="Download"
-                                      onClick={() => void handleDownloadEntry(entry)}
-                                    >
-                                      ⬇
-                                    </button>
-                                  </>
+                                  <button
+                                    className="icon-btn"
+                                    title="Download"
+                                    onClick={() => void handleDownloadEntry(entry)}
+                                  >
+                                    ⬇
+                                  </button>
                                 )}
                                 <button
                                   className="icon-btn"
@@ -1584,6 +1623,10 @@ export function App() {
                                   onClick={() =>
                                     setSftpAction({
                                       kind: "rename",
+                                      paneId: activeStats.backendPaneId,
+                                      epoch: activeStats.epoch,
+                                      remoteDir: activeSftpState.path,
+                                      host: activeSsh.host,
                                       entry,
                                       value: entry.display_name,
                                     })
@@ -1594,7 +1637,16 @@ export function App() {
                                 <button
                                   className="icon-btn"
                                   title="Delete"
-                                  onClick={() => setSftpAction({ kind: "delete", entry })}
+                                  onClick={() =>
+                                    setSftpAction({
+                                      kind: "delete",
+                                      paneId: activeStats.backendPaneId,
+                                      epoch: activeStats.epoch,
+                                      remoteDir: activeSftpState.path,
+                                      host: activeSsh.host,
+                                      entry,
+                                    })
+                                  }
                                 >
                                   ×
                                 </button>
@@ -1707,9 +1759,9 @@ export function App() {
         <div className="drop-overlay">
           <div className="drop-card">
             <strong>
-              Drop to upload → {activeSsh.username}@{activeSsh.host}:{sftpPath}
+              Drop to upload → {activeSsh.username}@{activeSsh.host}:{activeSftpState.path}
             </strong>
-            <span>Files will be uploaded safely via the active SSH/SFTP transport.</span>
+            <span>Files will be uploaded via backend-authorized grants on the active SSH transport.</span>
           </div>
         </div>
       )}
@@ -1753,7 +1805,7 @@ export function App() {
         </div>
       )}
 
-      {/* Password / Passphrase Prompt Modal (never saved to SQLite) */}
+      {/* Password / Key Passphrase Prompt Modal (supports encrypted private keys + macOS Keychain) */}
       {connectPromptProfile && (
         <div className="modal-backdrop">
           <div className="modal-card">
@@ -1762,21 +1814,32 @@ export function App() {
               {connectPromptProfile.username}@{connectPromptProfile.host}:{connectPromptProfile.port}
               {promptJumpProfile ? ` (via ${promptJumpProfile.name})` : ""}
             </p>
-            {promptJumpProfile?.auth_method === "password" && (
-              <input
-                type="password"
-                className="input-sm"
-                placeholder={`Jump host password (${promptJumpProfile.username}@${promptJumpProfile.host})`}
-                value={connectJumpSecret}
-                onChange={(e) => setConnectJumpSecret(e.target.value)}
-              />
-            )}
-            {connectPromptProfile.auth_method === "password" && (
+            {promptJumpProfile &&
+              (promptJumpProfile.auth_method === "password" ||
+                promptJumpProfile.auth_method === "key_file") && (
+                <input
+                  type="password"
+                  className="input-sm"
+                  placeholder={
+                    promptJumpProfile.auth_method === "key_file"
+                      ? `Jump key passphrase (optional, ${promptJumpProfile.host})`
+                      : `Jump host password (${promptJumpProfile.username}@${promptJumpProfile.host})`
+                  }
+                  value={connectJumpSecret}
+                  onChange={(e) => setConnectJumpSecret(e.target.value)}
+                />
+              )}
+            {(connectPromptProfile.auth_method === "password" ||
+              connectPromptProfile.auth_method === "key_file") && (
               <input
                 type="password"
                 autoFocus
                 className="input-sm"
-                placeholder="Target password (not stored in SQLite)"
+                placeholder={
+                  connectPromptProfile.auth_method === "key_file"
+                    ? "Private key passphrase (leave blank if unencrypted)"
+                    : "Target password (never stored in SQLite)"
+                }
                 value={connectSecret}
                 onChange={(e) => setConnectSecret(e.target.value)}
                 onKeyDown={(e) => {
@@ -1785,11 +1848,25 @@ export function App() {
                     const mode = connectPromptMode;
                     const sec = connectSecret;
                     const jSec = connectJumpSecret;
+                    const shouldSave = saveToKeychain;
                     setConnectPromptProfile(null);
                     setConnectSecret("");
                     setConnectJumpSecret("");
-                    if (mode === "split") openSshInSplit(p, sec, jSec || undefined);
-                    else openSshTab(p, sec, jSec || undefined);
+                    void (async () => {
+                      if (shouldSave && sec) {
+                        await invoke("save_profile_secret", { profileId: p.id, secret: sec }).catch(
+                          () => {}
+                        );
+                      }
+                      if (shouldSave && jSec && p.jump_profile_id) {
+                        await invoke("save_profile_secret", {
+                          profileId: p.jump_profile_id,
+                          secret: jSec,
+                        }).catch(() => {});
+                      }
+                      if (mode === "split") openSshInSplit(p, sec || undefined, jSec || undefined);
+                      else openSshTab(p, sec || undefined, jSec || undefined);
+                    })();
                   }
                 }}
               />
@@ -1881,21 +1958,21 @@ export function App() {
         </div>
       )}
 
-      {/* SFTP mkdir / rename / delete confirmation modal */}
+      {/* SFTP mkdir / rename / delete confirmation modal (bound to frozen paneId/epoch/host) */}
       {sftpAction && (
         <div className="modal-backdrop">
           <div className="modal-card">
             <h3>
               {sftpAction.kind === "mkdir"
-                ? "New Remote Folder"
+                ? `New Folder on ${sftpAction.host}`
                 : sftpAction.kind === "rename"
-                ? `Rename ${sftpAction.entry.display_name}`
-                : `Delete ${sftpAction.entry.display_name}?`}
+                ? `Rename ${sftpAction.entry.display_name} on ${sftpAction.host}`
+                : `Delete ${sftpAction.entry.display_name} on ${sftpAction.host}?`}
             </h3>
             {sftpAction.kind === "delete" ? (
               <p>
                 This will permanently remove <strong>{sftpAction.entry.display_name}</strong> on{" "}
-                {activeSsh?.host} (directories must be empty; no recursive delete).
+                <strong>{sftpAction.host}</strong> (directories must be empty; no recursive delete).
               </p>
             ) : (
               <input
@@ -1918,35 +1995,6 @@ export function App() {
                 onClick={() => void handleConfirmSftpAction()}
               >
                 {sftpAction.kind === "delete" ? "Delete" : "Confirm"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* M5: Remote Edit Version Conflict Guard Modal */}
-      {editConflict && (
-        <div className="modal-backdrop">
-          <div className="modal-card">
-            <h3>Remote File Conflict Detected</h3>
-            <p>{editConflict.message}</p>
-            <p>
-              To protect against silent data loss, HarborTerm blocked the save. Your local edited
-              copy is preserved.
-            </p>
-            <div className="modal-actions">
-              <button className="tb-btn" onClick={() => setEditConflict(null)}>
-                Cancel (Keep Local Copy)
-              </button>
-              <button
-                className="tb-btn btn-danger"
-                onClick={() => {
-                  const h = editConflict.handle;
-                  setEditConflict(null);
-                  void handleSaveEdit(h, true);
-                }}
-              >
-                Overwrite Remote Anyway
               </button>
             </div>
           </div>
