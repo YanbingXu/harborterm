@@ -280,9 +280,61 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
 def cmd_test(args: argparse.Namespace) -> int:
     if args.suite == "ssh":
-        rc, out, err = run_cmd([sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"], timeout=30.0)
-        print(sanitize_text(out or err))
-        return rc
+        run_dir = create_run_dir("ssh-interop")
+        source_snapshot = capture_source_snapshot(run_dir)
+        env = os.environ.copy()
+        env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
+
+        rc_fix, out_fix, err_fix = run_cmd(
+            [sys.executable, str(SSHD_FIXTURE), "self-test", "--runs", "1"],
+            timeout=30.0,
+            env=env,
+        )
+        rc_interop, out_interop, err_interop = (1, "", "skipped due to sshd fixture failure")
+        if rc_fix == 0:
+            rc_interop, out_interop, err_interop = run_cmd(
+                [
+                    cargo_bin(),
+                    "test",
+                    "--offline",
+                    "--release",
+                    "--manifest-path",
+                    str(REPO_ROOT / "Cargo.toml"),
+                    "-p",
+                    "harborterm-core",
+                    "--test",
+                    "ssh_interop",
+                    "--",
+                    "--nocapture",
+                ],
+                timeout=180.0,
+                env=env,
+            )
+
+        ok = rc_fix == 0 and rc_interop == 0
+        log_path = run_dir / "ssh-interop.log"
+        log_path.write_text(
+            sanitize_text(
+                f"=== ISOLATED SSHD FIXTURE SMOKE ===\n{out_fix}\n{err_fix}\n"
+                f"=== PRODUCTION SSH_MANAGER INTEROP (B01/B02/B03/B10/B11/B12/B13/B18) ===\n{out_interop}\n{err_interop}\n"
+            ),
+            encoding="utf-8",
+        )
+        rec = make_evidence(
+            test_id="M2-SSH-INTEROP",
+            result="PASS" if ok else "FAIL",
+            attempts=1,
+            build_profile="release",
+            metrics={
+                "fixture_smoke_exit_code": rc_fix,
+                "core_ssh_interop_exit_code": rc_interop,
+                "source_snapshot_sha256": sha256_file(source_snapshot),
+            },
+            artifacts=[str(log_path.relative_to(REPO_ROOT)), str(source_snapshot.relative_to(REPO_ROOT))],
+        )
+        (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rec, indent=2))
+        return 0 if ok else 1
 
     if args.suite == "unit":
         run_dir = create_run_dir("unit")
