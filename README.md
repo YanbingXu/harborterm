@@ -2,35 +2,46 @@
 
 > 面向 macOS（Apple Silicon `arm64`，macOS 15+）的开源 SSH 终端 + SFTP 侧边栏强联动远程工作站（Apache-2.0）。
 
-## 项目背景与开发方式
+## 项目背景与开发原则
 
-HarborTerm 源于用户希望在 Mac 上使用 MobaXterm 工作体验的需求。项目选择独立开发 macOS 同类产品，围绕会话管理、SSH 终端、联动 SFTP、文件传输和 X11/Linux GUI/EDA 工作流逐步交付，并做好 Mac 的原生交互。产品背景与版本边界见 [PRODUCT.md](./PRODUCT.md)。
+HarborTerm 源于在 macOS 上获得类似 MobaXterm 的 **SSH 终端 + SFTP 强联动**工作流体验，同时坚持 macOS 原生交互与严格安全边界。产品定位与 V1 范围边界见 [PRODUCT.md](./PRODUCT.md)，工程宪法见 [AGENTS.md](./AGENTS.md)，开源调研与复用依据见 [docs/OPEN_SOURCE_RESEARCH.md](./docs/OPEN_SOURCE_RESEARCH.md)。
 
-**先理解任务，再检索有效且持续维护的开源项目与社区，核验实际可行性，比较参考、复用、二次开发和继续自研，再进入实现。** 维护历史短可以接受，重点核验当前维护状态与核心功能可用性。具体要求见 [开源调研与复用规范](./docs/OPEN_SOURCE_RESEARCH.md)，所有 Agent 同时遵循 [AGENTS.md](./AGENTS.md)。
+## 当前真实进度（严格区分已实测与未验证）
 
-## 当前阶段
+当前生产工作区由根目录 Cargo Workspace（`crates/protocol-ssh`、`crates/core`、`apps/desktop/src-tauri`）与 Tauri v2 + React + `xterm.js` 前端构成，已可打包为带专属 `.icns` 图标的 macOS `.app` 与 `.dmg` 安装镜像。
 
-**M0 预研进行中（M0-0 基础与验收执行链尚未收口，M0-A 本地终端原型已可构建）**
-- 冻结文档与契约：Master Plan v3.0 已落盘。
-- M0-A 原型（`spikes/m0/ui-tauri`）：Tauri v2 + `xterm.js` + `portable-pty`、36B Raw Binary 帧与原子背压流控，已打包 10 MiB macOS 15+ `.app`。
-- 已完成本轮项目级开源筛选与最小构建实验：[开源调研与路线比较](./docs/research/open-source-landscape-2026-12-26.md)。Termalith / Runic 源码构建通过；NimbusTerm 完整构建失败、核心自测通过。当前进入 **Termalith 真实核心旅程与改造成本验证**，验证完成后拍板“基于 Termalith 二开”或“模块复用 + HarborTerm 自研”。完整 `verify m0` 仍为 `NOT_RUN`。
+- **已实现并纳入自动化验证的能力**：
+  - **终端与工作区**：本地 `zsh` PTY、36B Raw Binary 帧与原子流控 ACK、多标签页、递归分屏与拖拽调宽、`⌘F` 终端搜索、多行粘贴保护、明暗主题、原生 macOS 菜单。
+  - **SSH 与会话管理**：基于加固 MIT `protocol-ssh`（`russh`）的生产 `SshManager`，支持 SQLite v2 会话分组/收藏、单跳 `ProxyJump`（按跳板隔离 `TrustDomain`）、`~/.ssh/config` 白名单安全导入（`B24`）、交互式 Host Key 验证（`HostKeyChanged` 强制阻断）、Keyboard-interactive / OTP 弹窗与作用域受限 macOS Keychain 凭据存储。
+  - **联动 SFTP**：同连接复用、不透明 `EntryId`、按 `(paneId, epoch)` 隔离的前端目录状态与请求序号过滤、后端原生文件授权句柄（`grant_id`）上传/下载/Finder 拖拽、OSC 7 主机校验目录跟随、新建目录/重命名/安全删除、5 秒 SFTP 超时快速降级。
+  - **M5 远程文件覆盖**：按 [ADR-003](./docs/decisions/ADR-003-sftp-commit-policy.md) 当前保持**禁用**（保留安全下载），待协商真实 `posix-rename@openssh.com` 与持久化恢复状态完备并在条件开关下验证全绿后再开放。
+- **尚未达标 / 诚实保留 `NOT_RUN` 或 `BLOCKED` 的项目**：
+  - `verify m0..m6/release` 尚未接通完整门禁汇总；`integration` / `ui` / `native`（WDIO/XCUI）与 `benchmark` 套件仍为 `NOT_RUN`。
+  - **X11 图形转发实机验证（`X03–X04`）**：`BLOCKED`（待本机安装 XQuartz 并实测远端 Linux GUI / EDA）。
+  - **D2 正式签名与公证**：`BLOCKED`（待 Apple Developer ID 证书与公证凭据）。
+  - 详细残余缺陷与经独立评审修订后的四阶段路线图见 [docs/ROADMAP.md](./docs/ROADMAP.md)。
 
-## 统一入口
+## 安装与使用
+
+- 使用手册见 [docs/USER_GUIDE.md](./docs/USER_GUIDE.md)。
+- 本地打包产出位置：
+  - 应用包：`target/release/bundle/macos/HarborTerm.app`
+  - 拖拽安装镜像：`target/release/bundle/dmg/HarborTerm_0.1.0_aarch64.dmg`
+
+## 统一工程命令入口
 
 ```bash
 ./tools/project doctor         # 严格只读环境检查（不写文件、不装依赖）
-./tools/project test unit      # M0-A 前端构建 + Rust 单测 + TS 类型检查
-./tools/project test ssh       # 隔离 OpenSSH 本地冒烟夹具
+./tools/project test unit      # 前端 typecheck/build + Rust harborterm-core Release 单测
+./tools/project test ssh       # 隔离 OpenSSH 9.9p2 夹具 + 生产 SshManager 互操作回归
 ./tools/project build release  # D1 工程打包（macOS 15+ .app + 零测试桥校验）
 ./tools/project verify m0-0    # M0-0 门禁校验（如实输出 PASS/FAIL/INCONCLUSIVE）
+./tools/project evidence collect # 汇总不可变脱敏验收证据
 ```
 
-## 核心契约索引
+## 文档与受保护契约索引
 
-- [AGENTS.md](./AGENTS.md) — AI Agent 开发宪法与工程硬规则
-- [PRODUCT.md](./PRODUCT.md) — 产品定位与版本路线图
-- [DESIGN.md](./DESIGN.md) — 视觉与 macOS 交互基准
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — 系统架构与 M0–M6 总体计划
-- [SECURITY.md](./SECURITY.md) — 安全模型与权限边界
-- [RELEASE.md](./RELEASE.md) — 签名、公证与发布规范
-- [acceptance/manifest.yaml](./acceptance/manifest.yaml) — 受保护验收清单
+- **受保护基线**（不得在普通功能 PR 中修改）：[AGENTS.md](./AGENTS.md)、[SECURITY.md](./SECURITY.md)、[RELEASE.md](./RELEASE.md)、[acceptance/manifest.yaml](./acceptance/manifest.yaml)、[contracts/session.md](./contracts/session.md)、[contracts/terminal.md](./contracts/terminal.md)、[contracts/files.md](./contracts/files.md)
+- **产品与架构**：[PRODUCT.md](./PRODUCT.md)、[DESIGN.md](./DESIGN.md)、[ARCHITECTURE.md](./ARCHITECTURE.md)
+- **路线图与手册**：[docs/ROADMAP.md](./docs/ROADMAP.md)、[docs/USER_GUIDE.md](./docs/USER_GUIDE.md)
+- **架构决策记录（ADR-001 ~ ADR-008）**：[docs/decisions/](./docs/decisions/)
