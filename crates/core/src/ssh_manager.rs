@@ -15,7 +15,8 @@ use protocol_ssh::{
     ShellWriter, SshError, SshSession, Target, TransferOptions,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -205,8 +206,38 @@ struct SshPaneSession {
     ack_notify: Arc<Notify>,
     cancel: CancellationToken,
     active_transfers: Mutex<HashMap<u64, CancellationToken>>,
-    entries: Mutex<HashMap<u64, String>>,
+    /// Bounded multi-generation EntryId snapshots (last 4 lists) so out-of-order
+    /// `sftp_list` completions never wipe EntryIds still visible in the UI.
+    entry_snapshots: Mutex<VecDeque<HashMap<u64, String>>>,
     next_entry_id: AtomicU64,
+}
+
+const MAX_ENTRY_SNAPSHOTS: usize = 4;
+
+impl SshPaneSession {
+    fn resolve_entry(&self, entry_id: u64) -> Option<String> {
+        let guard = self
+            .entry_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for snap in guard.iter().rev() {
+            if let Some(p) = snap.get(&entry_id) {
+                return Some(p.clone());
+            }
+        }
+        None
+    }
+
+    fn push_entry_snapshot(&self, snap: HashMap<u64, String>) {
+        let mut guard = self
+            .entry_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_ENTRY_SNAPSHOTS {
+            guard.pop_front();
+        }
+        guard.push_back(snap);
+    }
 }
 
 pub struct SshManager {
@@ -408,7 +439,7 @@ impl SshManager {
             ack_notify: ack_notify.clone(),
             cancel: cancel.clone(),
             active_transfers: Mutex::new(HashMap::new()),
-            entries: Mutex::new(HashMap::new()),
+            entry_snapshots: Mutex::new(VecDeque::with_capacity(MAX_ENTRY_SNAPSHOTS)),
             next_entry_id: AtomicU64::new(1),
         });
 
@@ -609,8 +640,7 @@ impl SshManager {
             .unwrap_or_else(|_| remote_dir.to_string());
         let raw_entries = sftp.list(&canonical).await.map_err(format_ssh_error)?;
 
-        let mut table = pane.entries.lock().unwrap_or_else(|e| e.into_inner());
-        table.clear();
+        let mut snap = HashMap::with_capacity(raw_entries.len());
         let mut out = Vec::with_capacity(raw_entries.len());
         for e in raw_entries {
             let entry_id = pane.next_entry_id.fetch_add(1, Ordering::Relaxed);
@@ -619,7 +649,7 @@ impl SshManager {
             } else {
                 format!("{canonical}/{}", e.name)
             };
-            table.insert(entry_id, full_path);
+            snap.insert(entry_id, full_path);
             let kind = match e.kind {
                 RemoteKind::Dir => "dir",
                 RemoteKind::File => "file",
@@ -635,6 +665,7 @@ impl SshManager {
                 permissions: e.permissions,
             });
         }
+        pane.push_entry_snapshot(snap);
         out.sort_by(|a, b| {
             let a_dir = a.kind == "dir";
             let b_dir = b.kind == "dir";
@@ -680,8 +711,10 @@ impl SshManager {
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let upload_res = sftp
-            .upload(
+        let upload_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("TRANSFER_CANCELLED".to_string()),
+            res = sftp.upload(
                 local_path,
                 &remote_path,
                 TransferOptions::default(),
@@ -697,25 +730,24 @@ impl SshManager {
                         done: false,
                     });
                 },
-            )
-            .await
-            .map_err(format_ssh_error);
+            ) => res.map_err(format_ssh_error),
+        };
         pane.active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&transfer_id);
-        let bytes = upload_res?;
 
+        let transferred = upload_res.as_ref().copied().unwrap_or(0);
         (progress_sink)(TransferProgressEvent {
             pane_id,
             transfer_id,
             direction: "upload".into(),
             file_name,
-            bytes_transferred: bytes,
+            bytes_transferred: transferred,
             total_bytes: total,
             done: true,
         });
-        Ok(bytes)
+        upload_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -734,11 +766,7 @@ impl SshManager {
             .clone()
             .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
         let remote_path = pane
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&entry_id)
-            .cloned()
+            .resolve_entry(entry_id)
             .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
         let file_name = Path::new(&remote_path)
             .file_name()
@@ -754,8 +782,10 @@ impl SshManager {
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let download_res = sftp
-            .download(
+        let download_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("TRANSFER_CANCELLED".to_string()),
+            res = sftp.download(
                 &remote_path,
                 local_path,
                 TransferOptions {
@@ -774,25 +804,24 @@ impl SshManager {
                         done: false,
                     });
                 },
-            )
-            .await
-            .map_err(format_ssh_error);
+            ) => res.map_err(format_ssh_error),
+        };
         pane.active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&transfer_id);
-        let bytes = download_res?;
 
+        let transferred = download_res.as_ref().copied().unwrap_or(0);
         (progress_sink)(TransferProgressEvent {
             pane_id,
             transfer_id,
             direction: "download".into(),
             file_name,
-            bytes_transferred: bytes,
-            total_bytes: Some(bytes),
+            bytes_transferred: transferred,
+            total_bytes: Some(transferred),
             done: true,
         });
-        Ok(bytes)
+        download_res
     }
 
     pub async fn sftp_mkdir(
@@ -828,11 +857,7 @@ impl SshManager {
             .clone()
             .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
         let old_path = pane
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&entry_id)
-            .cloned()
+            .resolve_entry(entry_id)
             .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
         let parent = Path::new(&old_path)
             .parent()
@@ -857,11 +882,7 @@ impl SshManager {
             .clone()
             .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
         let remote_path = pane
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&entry_id)
-            .cloned()
+            .resolve_entry(entry_id)
             .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
         sftp.delete(&remote_path).await.map_err(format_ssh_error)
     }
@@ -916,11 +937,15 @@ impl SshManager {
                 st.on_close();
             }
             pane.ack_notify.notify_waiters();
-            let _ = tokio::time::timeout(Duration::from_secs(3), pane.writer.close()).await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), pane.session.disconnect()).await;
-            if let Some(jump) = &pane.jump_session {
-                let _ = tokio::time::timeout(Duration::from_secs(3), jump.disconnect()).await;
-            }
+            // P07: Unified 5-second total close deadline across writer, target session, and jump tunnel
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                let _ = pane.writer.close().await;
+                let _ = pane.session.disconnect().await;
+                if let Some(jump) = &pane.jump_session {
+                    let _ = jump.disconnect().await;
+                }
+            })
+            .await;
         }
     }
 
@@ -959,18 +984,44 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-fn sanitize_trust_domain(host: &str, port: u16) -> String {
-    let clean: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
+/// Collision-free TrustDomain encoding (canonical lowercase host + port + SHA-256 suffix).
+pub fn sanitize_trust_domain(host: &str, port: u16) -> String {
+    let normalized = host.trim().to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    hasher.update([0]);
+    hasher.update(port.to_le_bytes());
+    let hash_hex: String = hasher.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
         .collect();
-    format!("{clean}_{port}")
+    let readable: String = normalized
+        .chars()
+        .take(24)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    format!("{readable}_{port}_{hash_hex}")
+}
+
+#[cfg(test)]
+mod trust_domain_tests {
+    use super::sanitize_trust_domain;
+
+    #[test]
+    fn trust_domain_encoding_is_collision_free() {
+        assert_ne!(
+            sanitize_trust_domain("a.b", 22),
+            sanitize_trust_domain("a_b", 22)
+        );
+        assert_ne!(
+            sanitize_trust_domain("fe80::1%en0", 22),
+            sanitize_trust_domain("fe80::1%en1", 22)
+        );
+        assert_eq!(
+            sanitize_trust_domain("Bastion.Corp", 2222),
+            sanitize_trust_domain("bastion.corp", 2222)
+        );
+    }
 }
 
 fn format_ssh_error(err: SshError) -> String {

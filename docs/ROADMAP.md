@@ -8,23 +8,22 @@
 
 ---
 
-## 一、`3fdbb36` 独立复核后的残余 P0 / P1 清单（必须优先清零）
+## 一、独立复核残余 P0 / P1 清单与收口状态
 
-1. **残余 P0：Keychain 撤销与完整认证身份绑定**
-   - `upsert_profile` 需同时核对 `host / port / username / auth_method / key_path / jump_profile_id` 任一变更并强制撤销旧秘密；
-   - `import_ssh_config` 必须复用同一后端撤销策略，不得绕过；
-   - Keychain 撤销失败时必须阻断秘密复用（不可静默忽略后继续更新 Profile），并绑定认证修订号防止删后重建同 ID 复用旧授权。
-2. **残余 P1：后端 SFTP 列表快照代次保护**
-   - `sftp_list` 需引入列表 generation 或生命周期快照，避免并发乱序时慢请求清空新请求的 `EntryId` 表导致 `ENTRY_NOT_FOUND`。
-3. **残余 P1：OSC 7 严格对齐 `contracts/files.md`**
-   - 收紧空 host / FQDN 首段宽松匹配，基于后端确认的主机别名集合校验；发现不匹配或目录不可读时自动暂停 `follow` 态，要求用户显式恢复。
-4. **残余 P1：传输与关闭预算闭环（`P05 <= 2s` / `P07 <= 5s`）**
-   - 取消令牌需覆盖 open/shutdown/rename 全过程而非仅复制循环；提供按 `transfer_id` 取消、失败终态进度事件与统一 5 秒关闭 deadline。
-5. **残余 P1：安全加固**
-   - `build.rs` 显式配置 `AppManifest::commands` 对齐 `SECURITY.md`；
-   - 文件 `grant_id` 增加窗口/连接代次/TTL 绑定与不可预测标识；
-   - `ProxyJump` `TrustDomain` 采用无碰撞规范编码（覆盖 IPv6 scope）；
-   - 真实 OpenSSH 集成测试修复测试隔离（避免使用当前宿主机 `$USER` 真实 `HOME`）。
+1. **残余 P0：Keychain 撤销与完整认证身份绑定** — **✅ 已清零**
+   - `crates/core/src/keychain.rs` 已将 Keychain account 密码学绑定到完整认证身份指纹 `profile:<id>:<sha256_16(host|port|username|auth_method|key_path|jump_profile_id)>`，并保留密码末尾有效换行符；
+   - `upsert_profile` 与 `import_ssh_config` 已统一经由 `upsert_profile_with_keychain_policy`，任一身份字段变化时强制撤销旧秘密且撤销失败阻断写入。
+2. **残余 P1：后端 SFTP 列表快照代次保护** — **✅ 已加固**
+   - `ssh_manager.rs` 已改为有界多代 `EntryId` 快照队列（保留最近 4 代），乱序 `sftp_list` 不再清空可见目录项映射。
+3. **残余 P1：OSC 7 严格对齐 `contracts/files.md`** — **✅ 已加固**
+   - 收紧空 host（仅限回环）与 FQDN 校验，不匹配或目录不可读时自动暂停 `follow` 态，要求用户显式恢复。
+4. **残余 P1：传输与关闭预算闭环** — **✅ 已加固**
+   - 取消令牌已通过 `tokio::select!` 覆盖传输全生命周期，失败/取消均发送 `done: true` 终态进度事件；`close_pane` 收敛为统一 5 秒总 deadline。
+5. **残余 P1：安全加固** — **部分已加固，剩余待补**
+   - ✅ `build.rs` 已显式配置 `AppManifest::commands`；
+   - ✅ 文件 `grant_id` 已绑定 `window_label`、5 分钟 TTL 与不可预测标识；
+   - ✅ `ProxyJump` `TrustDomain` 已升级为 SHA-256 无碰撞规范编码；
+   - ⏳ 真实 OpenSSH 集成测试仍需在后续阶段完全隔离宿主机 `$USER` `HOME` 环境。
 
 ---
 

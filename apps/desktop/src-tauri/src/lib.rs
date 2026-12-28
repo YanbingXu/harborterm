@@ -13,15 +13,26 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{DragDropEvent, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
+const FILE_GRANT_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrantKind {
     Upload,
     Download,
+}
+
+#[derive(Debug, Clone)]
+struct FileGrantRecord {
+    kind: GrantKind,
+    window_label: String,
+    path: PathBuf,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,37 +45,80 @@ struct AppState {
     profiles: Arc<ProfileStore>,
     pty: Arc<PtyManager>,
     ssh: Arc<SshManager>,
-    file_grants: Mutex<HashMap<String, (GrantKind, PathBuf)>>,
+    file_grants: Mutex<HashMap<String, FileGrantRecord>>,
     next_grant_id: AtomicU64,
 }
 
 impl AppState {
-    fn register_grant(&self, kind: GrantKind, path: PathBuf) -> LocalFileGrant {
-        let id = self.next_grant_id.fetch_add(1, Ordering::Relaxed);
-        let grant_id = format!("grant-{id}");
+    fn register_grant(&self, window_label: &str, kind: GrantKind, path: PathBuf) -> LocalFileGrant {
+        let seq = self.next_grant_id.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let grant_id = format!("grant-{}-{seq}-{:x}", std::process::id(), nanos);
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_string();
-        self.file_grants
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(grant_id.clone(), (kind, path));
+        let now = Instant::now();
+        let mut guard = self.file_grants.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, rec| rec.expires_at > now);
+        guard.insert(
+            grant_id.clone(),
+            FileGrantRecord {
+                kind,
+                window_label: window_label.to_string(),
+                path,
+                expires_at: now + FILE_GRANT_TTL,
+            },
+        );
         LocalFileGrant {
             grant_id,
             file_name,
         }
     }
 
-    fn consume_grant(&self, grant_id: &str, expected: GrantKind) -> Result<PathBuf, String> {
+    fn consume_grant(
+        &self,
+        window_label: &str,
+        grant_id: &str,
+        expected: GrantKind,
+    ) -> Result<PathBuf, String> {
+        let now = Instant::now();
         let mut guard = self.file_grants.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, rec| rec.expires_at > now);
         match guard.remove(grant_id) {
-            Some((kind, path)) if kind == expected => Ok(path),
+            Some(rec) if rec.kind == expected && rec.window_label == window_label => Ok(rec.path),
             Some(_) => Err("UNAUTHORIZED_FILE_GRANT_PURPOSE".into()),
             None => Err("INVALID_OR_EXPIRED_FILE_GRANT".into()),
         }
     }
+}
+
+/// Unified backend Profile upsert policy shared by both manual edits and `~/.ssh/config` import.
+/// If any security-relevant identity field changes, revokes the old Keychain secret and blocks
+/// updating if revocation fails (defense-in-depth alongside identity-bound Keychain slots).
+fn upsert_profile_with_keychain_policy(
+    state: &AppState,
+    profile: &SshProfile,
+) -> Result<(), String> {
+    if let Some(old) = state
+        .profiles
+        .get_profile(&profile.id)
+        .map_err(|e| e.to_string())?
+    {
+        if keychain::auth_identity_fingerprint(&old)
+            != keychain::auth_identity_fingerprint(profile)
+        {
+            keychain::delete_profile_secret(&old)?;
+        }
+    }
+    state
+        .profiles
+        .upsert_profile(profile)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -104,17 +158,7 @@ fn upsert_profile(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _ = verify_main_window(&window)?;
-    // P0-1: If an existing profile's target host/port/username changed, revoke its saved Keychain secret
-    if let Ok(Some(old)) = state.profiles.get_profile(&profile.id) {
-        if old.host != profile.host || old.port != profile.port || old.username != profile.username
-        {
-            let _ = keychain::delete_profile_secret(&profile.id);
-        }
-    }
-    state
-        .profiles
-        .upsert_profile(&profile)
-        .map_err(|e| e.to_string())
+    upsert_profile_with_keychain_policy(&state, &profile)
 }
 
 #[tauri::command]
@@ -124,14 +168,27 @@ fn delete_profile(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let _ = verify_main_window(&window)?;
-    let _ = keychain::delete_profile_secret(&id);
+    if let Some(old) = state.profiles.get_profile(&id).map_err(|e| e.to_string())? {
+        keychain::delete_profile_secret(&old)?;
+    }
     state.profiles.delete_profile(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn has_profile_secret(window: WebviewWindow, profile_id: String) -> Result<bool, String> {
+fn has_profile_secret(
+    window: WebviewWindow,
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     let _ = verify_main_window(&window)?;
-    Ok(keychain::has_profile_secret(&profile_id))
+    let Some(profile) = state
+        .profiles
+        .get_profile(&profile_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    Ok(keychain::has_profile_secret(&profile))
 }
 
 #[tauri::command]
@@ -139,15 +196,32 @@ fn save_profile_secret(
     window: WebviewWindow,
     profile_id: String,
     secret: String,
+    state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _ = verify_main_window(&window)?;
-    keychain::save_profile_secret(&profile_id, &secret)
+    let profile = state
+        .profiles
+        .get_profile(&profile_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
+    keychain::save_profile_secret(&profile, &secret)
 }
 
 #[tauri::command]
-fn delete_profile_secret(window: WebviewWindow, profile_id: String) -> Result<(), String> {
+fn delete_profile_secret(
+    window: WebviewWindow,
+    profile_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let _ = verify_main_window(&window)?;
-    keychain::delete_profile_secret(&profile_id)
+    if let Some(profile) = state
+        .profiles
+        .get_profile(&profile_id)
+        .map_err(|e| e.to_string())?
+    {
+        keychain::delete_profile_secret(&profile)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -182,10 +256,7 @@ fn import_ssh_config(
     };
     let report = parse_ssh_config_file(&cfg_path, home.as_deref())?;
     for profile in &report.imported {
-        state
-            .profiles
-            .upsert_profile(profile)
-            .map_err(|e| e.to_string())?;
+        upsert_profile_with_keychain_policy(&state, profile)?;
     }
     Ok(report)
 }
@@ -332,21 +403,25 @@ async fn connect_ssh_pane(
 
     let effective_secret = match secret.filter(|s| !s.is_empty()) {
         Some(s) => Some(s),
-        None => keychain::load_profile_secret(&profile.id).ok().flatten(),
+        None => keychain::load_profile_secret(&profile).ok().flatten(),
     };
 
-    let auth = build_auth(profile.auth_method, effective_secret, profile.key_path)?;
+    let auth = build_auth(
+        profile.auth_method.clone(),
+        effective_secret,
+        profile.key_path.clone(),
+    )?;
 
-    let jump = match profile.jump_profile_id.filter(|s| !s.trim().is_empty()) {
+    let jump = match profile.jump_profile_id.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(jid) => {
             let jp = state
                 .profiles
-                .get_profile(&jid)
+                .get_profile(jid)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("jump profile '{jid}' not found"))?;
             let eff_jump_secret = match jump_secret.filter(|s| !s.is_empty()) {
                 Some(s) => Some(s),
-                None => keychain::load_profile_secret(&jp.id).ok().flatten(),
+                None => keychain::load_profile_secret(&jp).ok().flatten(),
             };
             let j_auth = build_auth(jp.auth_method, eff_jump_secret, jp.key_path)?;
             Some(JumpHopConfig {
@@ -479,14 +554,14 @@ async fn pick_upload_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Option<LocalFileGrant>, String> {
-    let _ = verify_main_window(&window)?;
+    let label = verify_main_window(&window)?.to_string();
     let picked = tokio::task::spawn_blocking(move || window.dialog().file().blocking_pick_file())
         .await
         .map_err(|e| format!("dialog task failed: {e}"))?;
     match picked {
         Some(fp) => {
             let path = file_path_to_pathbuf(fp)?;
-            Ok(Some(state.register_grant(GrantKind::Upload, path)))
+            Ok(Some(state.register_grant(&label, GrantKind::Upload, path)))
         }
         None => Ok(None),
     }
@@ -498,7 +573,7 @@ async fn pick_download_path(
     default_name: String,
     state: State<'_, AppState>,
 ) -> Result<Option<LocalFileGrant>, String> {
-    let _ = verify_main_window(&window)?;
+    let label = verify_main_window(&window)?.to_string();
     let picked = tokio::task::spawn_blocking(move || {
         window
             .dialog()
@@ -511,7 +586,7 @@ async fn pick_download_path(
     match picked {
         Some(fp) => {
             let path = file_path_to_pathbuf(fp)?;
-            Ok(Some(state.register_grant(GrantKind::Download, path)))
+            Ok(Some(state.register_grant(&label, GrantKind::Download, path)))
         }
         None => Ok(None),
     }
@@ -546,7 +621,7 @@ async fn sftp_upload(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let label = verify_main_window(&window)?.to_string();
-    let local_path = state.consume_grant(&grant_id, GrantKind::Upload)?;
+    let local_path = state.consume_grant(&label, &grant_id, GrantKind::Upload)?;
     let win_c = window.clone();
     let progress_sink: ProgressSink = Arc::new(move |ev| {
         let _ = win_c.emit("harborterm://transfer-progress", ev);
@@ -574,7 +649,7 @@ async fn sftp_download(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let label = verify_main_window(&window)?.to_string();
-    let local_path = state.consume_grant(&grant_id, GrantKind::Download)?;
+    let local_path = state.consume_grant(&label, &grant_id, GrantKind::Download)?;
     let win_c = window.clone();
     let progress_sink: ProgressSink = Arc::new(move |ev| {
         let _ = win_c.emit("harborterm://transfer-progress", ev);
@@ -757,11 +832,12 @@ pub fn run() {
                     }
                     DragDropEvent::Drop { paths, .. } => {
                         let _ = window.emit("harborterm://native-drop-hover", false);
+                        let label = window.label().to_string();
                         let state = window.state::<AppState>();
                         let grants: Vec<LocalFileGrant> = paths
                             .iter()
                             .filter(|p| p.is_file())
-                            .map(|p| state.register_grant(GrantKind::Upload, p.clone()))
+                            .map(|p| state.register_grant(&label, GrantKind::Upload, p.clone()))
                             .collect();
                         if !grants.is_empty() {
                             let _ = window.emit("harborterm://native-drop-grants", grants);

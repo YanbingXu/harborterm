@@ -457,7 +457,7 @@ export class TerminalController {
           managed.ackStopped = true;
           return;
         }
-        // Exponential backoff instead of immediate tight-loop recursion
+        // Linear backoff instead of immediate tight-loop recursion
         if (managed.ackRetryTimer === null) {
           const delayMs = 200 * managed.ackFailures;
           managed.ackRetryTimer = window.setTimeout(() => {

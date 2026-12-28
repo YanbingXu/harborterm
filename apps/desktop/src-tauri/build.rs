@@ -1,3 +1,37 @@
 fn main() {
-    tauri_build::build()
+    let attrs = tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "list_profiles",
+            "upsert_profile",
+            "delete_profile",
+            "has_profile_secret",
+            "save_profile_secret",
+            "delete_profile_secret",
+            "toggle_favorite",
+            "import_ssh_config",
+            "create_local_pane",
+            "start_local_pane",
+            "write_local_input",
+            "resize_local_pane",
+            "ack_local_bytes",
+            "close_local_pane",
+            "connect_ssh_pane",
+            "answer_host_key",
+            "answer_kbd_interactive",
+            "write_ssh_input",
+            "resize_ssh_pane",
+            "ack_ssh_bytes",
+            "close_ssh_pane",
+            "pick_upload_file",
+            "pick_download_path",
+            "sftp_list",
+            "sftp_upload",
+            "sftp_download",
+            "sftp_mkdir",
+            "sftp_rename",
+            "sftp_delete",
+            "sftp_cancel",
+        ]),
+    );
+    tauri_build::try_build(attrs).expect("failed to run tauri-build");
 }

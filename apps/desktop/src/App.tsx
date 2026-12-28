@@ -122,22 +122,23 @@ function sftpKeyOf(paneId: number, epoch: number): string {
 }
 
 /**
- * P1-2: Strict OSC 7 host verification — reject mismatched remote hosts so nested SSH
- * sessions cannot navigate the outer server's SFTP sidebar to an unintended path.
+ * P1-2: Strict OSC 7 host verification per contracts/files.md —
+ * rejects empty host for non-loopback remotes and rejects mismatched FQDNs
+ * so nested SSH sessions cannot navigate the outer server's SFTP sidebar.
  */
 function osc7HostMatches(oscHost: string, connectedHost: string): boolean {
   const oh = oscHost.trim().toLowerCase();
   const ch = connectedHost.trim().toLowerCase();
-  if (!oh) return true; // Empty hostname in file:///path refers to current shell host
+  const isLoopback = ch === "127.0.0.1" || ch === "::1" || ch === "localhost";
+  if (!oh) return isLoopback;
   if (oh === ch) return true;
-  if (oh === "localhost" && (ch === "127.0.0.1" || ch === "::1" || ch === "localhost")) {
-    return true;
-  }
-  // Allow short hostname match against FQDN (e.g. "prod01" == "prod01.corp.internal")
-  const chShort = ch.split(".")[0];
-  const ohShort = oh.split(".")[0];
-  if (chShort && ohShort && chShort === ohShort && !/^\d+$/.test(chShort)) {
-    return true;
+  if (oh === "localhost" && isLoopback) return true;
+  // Only allow bare short hostname (no dots) matching the exact first label of a non-IP FQDN
+  if (!oh.includes(".") && ch.includes(".")) {
+    const chFirst = ch.split(".")[0];
+    if (chFirst && !/^\d+$/.test(chFirst) && oh === chFirst) {
+      return true;
+    }
   }
   return false;
 }
@@ -559,7 +560,8 @@ export function App() {
     if (!osc7HostMatches(oscHost, st.sshInfo.host)) {
       updateSftpState(key, (prev) => ({
         ...prev,
-        followStatus: `Ignored (host mismatch: ${oscHost})`,
+        follow: false,
+        followStatus: `Paused (host mismatch: ${oscHost || "empty"})`,
       }));
       return;
     }
@@ -567,7 +569,8 @@ export function App() {
     void loadSftpDir(st.backendPaneId, st.epoch, oscPath, { silentError: true }).then((ok) => {
       updateSftpState(key, (prev) => ({
         ...prev,
-        followStatus: ok ? `OSC 7: ${oscPath}` : "OSC 7 ignored (unreadable)",
+        follow: ok ? prev.follow : false,
+        followStatus: ok ? `OSC 7: ${oscPath}` : "Paused (OSC 7 path unreadable)",
       }));
     });
   };
