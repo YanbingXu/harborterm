@@ -11,8 +11,8 @@ use crate::flow_control::{
 use crate::pty_manager::{FrameSink, MAX_INPUT_BYTES, MAX_PANES_PER_WINDOW};
 use protocol_ssh::{
     Auth, CancellationToken, ConnectOptions, FileKnownHosts, HostKeyDecider, HostKeyDecision,
-    HostKeyInfo, RemoteKind, SftpClient, ShellEvent, ShellWriter, SshError, SshSession, Target,
-    TransferOptions,
+    HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, SftpClient, ShellEvent,
+    ShellWriter, SshError, SshSession, Target, TransferOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -83,8 +83,75 @@ pub struct TransferProgressEvent {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbdPromptItem {
+    pub text: String,
+    pub echo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbdChallenge {
+    pub challenge_id: u64,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<KbdPromptItem>,
+}
+
 pub type HostKeyPromptSink = Arc<dyn Fn(HostKeyPrompt) + Send + Sync>;
+pub type KbdPromptSink = Arc<dyn Fn(KbdChallenge) + Send + Sync>;
 pub type ProgressSink = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
+
+struct InteractiveKbd {
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<KbdAnswers>>>>,
+    next_challenge: Arc<AtomicU64>,
+    prompt_sink: KbdPromptSink,
+}
+
+impl KbdInteractive for InteractiveKbd {
+    fn answer<'a>(
+        &'a self,
+        request: &'a KbdRequest,
+    ) -> Pin<Box<dyn Future<Output = KbdAnswers> + Send + 'a>> {
+        let challenge_id = self.next_challenge.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(challenge_id, tx);
+        (self.prompt_sink)(KbdChallenge {
+            challenge_id,
+            host: request.host.clone(),
+            port: request.port,
+            user: request.user.clone(),
+            name: request.name.clone(),
+            instructions: request.instructions.clone(),
+            prompts: request
+                .prompts
+                .iter()
+                .map(|p| KbdPromptItem {
+                    text: p.text.clone(),
+                    echo: p.echo,
+                })
+                .collect(),
+        });
+        let pending = self.pending.clone();
+        Box::pin(async move {
+            match tokio::time::timeout(Duration::from_secs(120), rx).await {
+                Ok(Ok(answers)) => answers,
+                _ => {
+                    pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&challenge_id);
+                    None
+                }
+            }
+        })
+    }
+}
 
 struct InteractiveDecider {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostKeyDecision>>>>,
@@ -149,6 +216,7 @@ pub struct SshManager {
     next_transfer_id: AtomicU64,
     global_in_flight: Arc<AtomicUsize>,
     pending_host_keys: Arc<Mutex<HashMap<u64, oneshot::Sender<HostKeyDecision>>>>,
+    pending_kbd: Arc<Mutex<HashMap<u64, oneshot::Sender<KbdAnswers>>>>,
     panes: Arc<Mutex<HashMap<u32, Arc<SshPaneSession>>>>,
 }
 
@@ -161,8 +229,25 @@ impl SshManager {
             next_transfer_id: AtomicU64::new(1),
             global_in_flight: Arc::new(AtomicUsize::new(0)),
             pending_host_keys: Arc::new(Mutex::new(HashMap::new())),
+            pending_kbd: Arc::new(Mutex::new(HashMap::new())),
             panes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn answer_kbd_interactive(
+        &self,
+        challenge_id: u64,
+        answers: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        let tx = self
+            .pending_kbd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&challenge_id)
+            .ok_or_else(|| format!("kbd challenge {challenge_id} expired or not found"))?;
+        let converted = answers.map(|list| list.into_iter().map(Into::into).collect());
+        tx.send(converted)
+            .map_err(|_| "kbd challenge receiver closed".to_string())
     }
 
     pub fn answer_host_key(&self, challenge_id: u64, answer: HostKeyAnswer) -> Result<(), String> {
@@ -193,6 +278,7 @@ impl SshManager {
         rows: u16,
         cols: u16,
         prompt_sink: HostKeyPromptSink,
+        kbd_sink: Option<KbdPromptSink>,
         frame_sink: FrameSink,
     ) -> Result<SshPaneConnected, String> {
         {
@@ -221,6 +307,14 @@ impl SshManager {
         let mut opts = ConnectOptions::new(known_hosts, decider);
         opts.connect_timeout = Duration::from_secs(15);
         opts.timeout = Duration::from_secs(130);
+        opts.keepalive = Some(Duration::from_secs(15));
+        if let Some(ksink) = kbd_sink {
+            opts.kbd = Some(Arc::new(InteractiveKbd {
+                pending: self.pending_kbd.clone(),
+                next_challenge: self.next_challenge_id.clone(),
+                prompt_sink: ksink,
+            }));
+        }
 
         let target = Target {
             host: host.clone(),
@@ -662,6 +756,77 @@ impl SshManager {
         Ok(bytes)
     }
 
+    pub async fn sftp_mkdir(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        remote_dir: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let clean = validate_single_name(name)?;
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let sftp = pane
+            .sftp
+            .clone()
+            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
+        let target = join_remote(remote_dir, clean);
+        sftp.create_dir(&target).await.map_err(format_ssh_error)
+    }
+
+    pub async fn sftp_rename(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        entry_id: u64,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let clean = validate_single_name(new_name)?;
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let sftp = pane
+            .sftp
+            .clone()
+            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
+        let old_path = pane
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry_id)
+            .cloned()
+            .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
+        let parent = Path::new(&old_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("/");
+        let new_path = join_remote(parent, clean);
+        sftp.rename(&old_path, &new_path)
+            .await
+            .map_err(format_ssh_error)
+    }
+
+    pub async fn sftp_delete(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        entry_id: u64,
+    ) -> Result<(), String> {
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let sftp = pane
+            .sftp
+            .clone()
+            .ok_or_else(|| "SFTP_UNAVAILABLE".to_string())?;
+        let remote_path = pane
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry_id)
+            .cloned()
+            .ok_or_else(|| format!("ENTRY_NOT_FOUND: {entry_id}"))?;
+        sftp.delete(&remote_path).await.map_err(format_ssh_error)
+    }
+
     pub fn cancel_transfers(&self, window_label: &str, pane_id: u32) -> Result<(), String> {
         let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
         let pane = panes
@@ -719,6 +884,27 @@ impl SshManager {
         for id in ids {
             self.close_pane(None, id).await;
         }
+    }
+}
+
+fn validate_single_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\0')
+    {
+        return Err("invalid file or directory name".into());
+    }
+    Ok(trimmed)
+}
+
+fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
     }
 }
 

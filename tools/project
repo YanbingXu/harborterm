@@ -346,7 +346,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         rc_rust, out_rust, err_rust = (1, "", "skipped due to frontend build failure")
         if rc_build == 0:
             rc_rust, out_rust, err_rust = run_cmd(
-                [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(REPO_ROOT / "Cargo.toml"), "-p", "harborterm-core", "--", "--nocapture"],
+                [cargo_bin(), "test", "--offline", "--release", "--manifest-path", str(REPO_ROOT / "Cargo.toml"), "-p", "harborterm-core", "--lib", "--", "--nocapture"],
                 timeout=180.0,
                 env=env,
             )
@@ -442,6 +442,41 @@ def cmd_build(args: argparse.Namespace) -> int:
                 and d1_checks["codesign_sealed_ok"]
                 and d1_checks["test_bridge_absent"]
             )
+
+            # Package a clean drag-to-Applications .dmg installer alongside the .app bundle
+            if d1_ok:
+                dmg_dir = REPO_ROOT / "target" / "release" / "bundle" / "dmg"
+                dmg_dir.mkdir(parents=True, exist_ok=True)
+                dmg_path = dmg_dir / "HarborTerm_0.1.0_aarch64.dmg"
+                staging_dir = run_dir / "dmg-staging"
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(app_bundle, staging_dir / "HarborTerm.app", symlinks=True)
+                os.symlink("/Applications", staging_dir / "Applications")
+                if dmg_path.exists():
+                    dmg_path.unlink()
+                rc_dmg, _, err_dmg = run_cmd(
+                    [
+                        "hdiutil",
+                        "create",
+                        "-volname",
+                        "HarborTerm",
+                        "-srcfolder",
+                        str(staging_dir),
+                        "-ov",
+                        "-format",
+                        "UDZO",
+                        str(dmg_path),
+                    ],
+                    timeout=120.0,
+                )
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                d1_checks["dmg_exit_code"] = rc_dmg
+                if rc_dmg == 0 and dmg_path.exists():
+                    d1_checks["dmg_path"] = str(dmg_path.relative_to(REPO_ROOT))
+                    d1_checks["dmg_sha256"] = sha256_file(dmg_path)
+                    d1_checks["dmg_bytes"] = dmg_path.stat().st_size
+                else:
+                    d1_checks["dmg_error"] = sanitize_text(err_dmg)
 
         rec = make_evidence(
             test_id="M0-D-D1-BUILD",

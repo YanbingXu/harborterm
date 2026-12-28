@@ -1,10 +1,11 @@
 use harborterm_core::flow_control::FlowMetrics;
+use harborterm_core::keychain;
 use harborterm_core::protocol_ssh::Auth;
 use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
 use harborterm_core::ssh_config::{parse_ssh_config_file, SshConfigImportReport};
 use harborterm_core::ssh_manager::{
-    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, ProgressSink, SshManager,
-    SshPaneConnected,
+    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, KbdPromptSink,
+    ProgressSink, SshManager, SshPaneConnected,
 };
 use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
 use serde::Serialize;
@@ -59,7 +60,30 @@ fn delete_profile(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let _ = verify_main_window(&window)?;
+    let _ = keychain::delete_profile_secret(&id);
     state.profiles.delete_profile(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn has_profile_secret(window: WebviewWindow, profile_id: String) -> Result<bool, String> {
+    let _ = verify_main_window(&window)?;
+    Ok(keychain::has_profile_secret(&profile_id))
+}
+
+#[tauri::command]
+fn save_profile_secret(
+    window: WebviewWindow,
+    profile_id: String,
+    secret: String,
+) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    keychain::save_profile_secret(&profile_id, &secret)
+}
+
+#[tauri::command]
+fn delete_profile_secret(window: WebviewWindow, profile_id: String) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    keychain::delete_profile_secret(&profile_id)
 }
 
 #[tauri::command]
@@ -221,6 +245,7 @@ fn close_local_pane(
 #[allow(clippy::too_many_arguments)]
 async fn connect_ssh_pane(
     window: WebviewWindow,
+    profile_id: Option<String>,
     host: String,
     port: u16,
     username: String,
@@ -236,7 +261,16 @@ async fn connect_ssh_pane(
 ) -> Result<SshPaneConnected, String> {
     let label = verify_main_window(&window)?.to_string();
 
-    let auth = build_auth(auth_method, secret, key_path)?;
+    // If no inline secret was provided and profile_id is known, check scoped macOS Keychain
+    let effective_secret = match secret.filter(|s| !s.is_empty()) {
+        Some(s) => Some(s),
+        None => match profile_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(pid) => keychain::load_profile_secret(pid).ok().flatten(),
+            None => None,
+        },
+    };
+
+    let auth = build_auth(auth_method, effective_secret, key_path)?;
 
     let jump = match jump_profile_id.filter(|s| !s.trim().is_empty()) {
         Some(jid) => {
@@ -245,7 +279,11 @@ async fn connect_ssh_pane(
                 .get_profile(&jid)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("jump profile '{jid}' not found"))?;
-            let j_auth = build_auth(jp.auth_method, jump_secret, jp.key_path)?;
+            let eff_jump_secret = match jump_secret.filter(|s| !s.is_empty()) {
+                Some(s) => Some(s),
+                None => keychain::load_profile_secret(&jid).ok().flatten(),
+            };
+            let j_auth = build_auth(jp.auth_method, eff_jump_secret, jp.key_path)?;
             Some(JumpHopConfig {
                 host: jp.host,
                 port: jp.port,
@@ -259,6 +297,10 @@ async fn connect_ssh_pane(
     let win_for_prompt = window.clone();
     let prompt_sink: HostKeyPromptSink = Arc::new(move |prompt| {
         let _ = win_for_prompt.emit("harborterm://host-key-prompt", prompt);
+    });
+    let win_for_kbd = window.clone();
+    let kbd_sink: KbdPromptSink = Arc::new(move |challenge| {
+        let _ = win_for_kbd.emit("harborterm://kbd-prompt", challenge);
     });
     let frame_sink: FrameSink = Arc::new(move |frame: Vec<u8>| {
         on_frame
@@ -278,9 +320,21 @@ async fn connect_ssh_pane(
             rows,
             cols,
             prompt_sink,
+            Some(kbd_sink),
             frame_sink,
         )
         .await
+}
+
+#[tauri::command]
+fn answer_kbd_interactive(
+    window: WebviewWindow,
+    challenge_id: u64,
+    answers: Option<Vec<String>>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    state.ssh.answer_kbd_interactive(challenge_id, answers)
 }
 
 #[tauri::command]
@@ -427,6 +481,53 @@ async fn sftp_download(
 }
 
 #[tauri::command]
+async fn sftp_mkdir(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    remote_dir: String,
+    name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .sftp_mkdir(&label, pane_id, epoch, &remote_dir, &name)
+        .await
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    entry_id: u64,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .sftp_rename(&label, pane_id, epoch, entry_id, &new_name)
+        .await
+}
+
+#[tauri::command]
+async fn sftp_delete(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    entry_id: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .sftp_delete(&label, pane_id, epoch, entry_id)
+        .await
+}
+
+#[tauri::command]
 fn sftp_cancel(
     window: WebviewWindow,
     pane_id: u32,
@@ -539,6 +640,9 @@ pub fn run() {
             list_profiles,
             upsert_profile,
             delete_profile,
+            has_profile_secret,
+            save_profile_secret,
+            delete_profile_secret,
             toggle_favorite,
             import_ssh_config,
             create_local_pane,
@@ -549,6 +653,7 @@ pub fn run() {
             close_local_pane,
             connect_ssh_pane,
             answer_host_key,
+            answer_kbd_interactive,
             write_ssh_input,
             resize_ssh_pane,
             ack_ssh_bytes,
@@ -556,6 +661,9 @@ pub fn run() {
             sftp_list,
             sftp_upload,
             sftp_download,
+            sftp_mkdir,
+            sftp_rename,
+            sftp_delete,
             sftp_cancel,
         ])
         .build(tauri::generate_context!())

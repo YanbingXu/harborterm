@@ -215,6 +215,7 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::Reject, reject_prompts.clone()),
+            None,
             sink_noop.clone(),
         )
         .await;
@@ -247,6 +248,7 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, accept_prompts.clone()),
+            None,
             frame_sink,
         )
         .await
@@ -325,6 +327,33 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
     assert_eq!(downloaded, payload_bytes.len() as u64);
     assert_eq!(sha256_hex(&std::fs::read(&local_dst).unwrap()), expected_sha);
 
+    // SFTP management operations: mkdir -> rename -> delete
+    mgr.sftp_mkdir("main", conn.pane_id, conn.epoch, &remote_dir_str, "sub_a")
+        .await
+        .expect("sftp_mkdir");
+    let (_c2, entries2) = mgr
+        .sftp_list("main", conn.pane_id, conn.epoch, &remote_dir_str)
+        .await
+        .expect("sftp_list after mkdir");
+    let sub_a = entries2
+        .iter()
+        .find(|e| e.display_name == "sub_a" && e.kind == "dir")
+        .expect("sub_a dir present");
+    mgr.sftp_rename("main", conn.pane_id, conn.epoch, sub_a.entry_id, "sub_b")
+        .await
+        .expect("sftp_rename");
+    let (_c3, entries3) = mgr
+        .sftp_list("main", conn.pane_id, conn.epoch, &remote_dir_str)
+        .await
+        .expect("sftp_list after rename");
+    let sub_b = entries3
+        .iter()
+        .find(|e| e.display_name == "sub_b" && e.kind == "dir")
+        .expect("sub_b dir present");
+    mgr.sftp_delete("main", conn.pane_id, conn.epoch, sub_b.entry_id)
+        .await
+        .expect("sftp_delete");
+
     // B18: Stale epoch must be strictly rejected
     let stale_err = mgr
         .sftp_list("main", conn.pane_id, conn.epoch + 99, &remote_dir_str)
@@ -350,6 +379,7 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::Reject, reconnect_prompts.clone()),
+            None,
             sink_noop.clone(),
         )
         .await
@@ -374,6 +404,7 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, changed_prompts.clone()),
+            None,
             sink_noop,
         )
         .await;
@@ -415,6 +446,7 @@ async fn b10_b11_production_ssh_manager_single_hop_proxy_jump() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, prompts.clone()),
+            None,
             sink_noop.clone(),
         )
         .await
@@ -452,6 +484,7 @@ async fn b10_b11_production_ssh_manager_single_hop_proxy_jump() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptAndSave, prompts),
+            None,
             sink_noop,
         )
         .await;
@@ -486,6 +519,7 @@ async fn b13_sftp_disabled_degrades_gracefully_while_shell_stays_usable() {
             24,
             80,
             auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptOnce, prompts),
+            None,
             sink_noop,
         )
         .await

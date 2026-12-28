@@ -57,6 +57,21 @@ interface HostKeyPrompt {
   fingerprint: string;
 }
 
+interface KbdPromptItem {
+  text: string;
+  echo: boolean;
+}
+
+interface KbdChallenge {
+  challenge_id: number;
+  host: string;
+  port: number;
+  user: string;
+  name: string;
+  instructions: string;
+  prompts: KbdPromptItem[];
+}
+
 interface RemoteEntry {
   entry_id: number;
   display_name: string;
@@ -309,14 +324,25 @@ export function App() {
   const [draftKeyPath, setDraftKeyPath] = useState("");
   const [draftJumpId, setDraftJumpId] = useState("");
 
-  // Password / Passphrase connect modal (supports target + optional jump secret)
+  // Password / Passphrase connect modal (supports target + optional jump secret + macOS Keychain)
   const [connectPromptProfile, setConnectPromptProfile] = useState<SshProfile | null>(null);
   const [connectPromptMode, setConnectPromptMode] = useState<"tab" | "split">("tab");
   const [connectSecret, setConnectSecret] = useState("");
   const [connectJumpSecret, setConnectJumpSecret] = useState("");
+  const [saveToKeychain, setSaveToKeychain] = useState(false);
 
-  // Host key verification modal (B01)
+  // Host key verification modal (B01) & Keyboard-interactive / OTP modal (B08/B09)
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null);
+  const [kbdChallenge, setKbdChallenge] = useState<KbdChallenge | null>(null);
+  const [kbdAnswers, setKbdAnswers] = useState<string[]>([]);
+
+  // SFTP inline modal (mkdir / rename / delete confirmation)
+  const [sftpAction, setSftpAction] = useState<
+    | { kind: "mkdir"; value: string }
+    | { kind: "rename"; entry: RemoteEntry; value: string }
+    | { kind: "delete"; entry: RemoteEntry }
+    | null
+  >(null);
 
   // M3: Terminal Find bar & Multi-line Paste Guard
   const [findOpen, setFindOpen] = useState(false);
@@ -386,16 +412,21 @@ export function App() {
     void reloadProfiles();
   }, [reloadProfiles]);
 
-  // Listen to backend host-key verification & transfer progress events
+  // Listen to backend host-key, keyboard-interactive/OTP & transfer progress events
   useEffect(() => {
     const unlistenHk = listen<HostKeyPrompt>("harborterm://host-key-prompt", (ev) => {
       setHostKeyPrompt(ev.payload);
+    });
+    const unlistenKbd = listen<KbdChallenge>("harborterm://kbd-prompt", (ev) => {
+      setKbdChallenge(ev.payload);
+      setKbdAnswers(ev.payload.prompts.map(() => ""));
     });
     const unlistenTx = listen<TransferProgressEvent>("harborterm://transfer-progress", (ev) => {
       setTransfer(ev.payload.done ? null : ev.payload);
     });
     return () => {
       void unlistenHk.then((f) => f());
+      void unlistenKbd.then((f) => f());
       void unlistenTx.then((f) => f());
     };
   }, []);
@@ -537,6 +568,7 @@ export function App() {
     const paneId = nextId("pane");
     const title = profile.name || `${profile.username}@${profile.host}`;
     const spec: SshConnectSpec = {
+      profile_id: profile.id,
       host: profile.host,
       port: profile.port,
       username: profile.username,
@@ -564,6 +596,7 @@ export function App() {
       const splitId = nextId("split");
       const title = profile.name || `${profile.username}@${profile.host}`;
       const spec: SshConnectSpec = {
+        profile_id: profile.id,
         host: profile.host,
         port: profile.port,
         username: profile.username,
@@ -860,6 +893,80 @@ export function App() {
     await invoke("answer_host_key", { challengeId: cid, answer });
   };
 
+  const handleAnswerKbd = async (submit: boolean) => {
+    if (!kbdChallenge) return;
+    const cid = kbdChallenge.challenge_id;
+    const ans = submit ? kbdAnswers : null;
+    setKbdChallenge(null);
+    setKbdAnswers([]);
+    await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans });
+  };
+
+  const handleConfirmSftpAction = async () => {
+    if (!sftpAction || !activeStats || activeStats.kind !== "ssh") return;
+    const action = sftpAction;
+    setSftpAction(null);
+    setSftpError(null);
+    try {
+      if (action.kind === "mkdir") {
+        await invoke("sftp_mkdir", {
+          paneId: activeStats.backendPaneId,
+          epoch: activeStats.epoch,
+          remoteDir: sftpPath,
+          name: action.value,
+        });
+      } else if (action.kind === "rename") {
+        await invoke("sftp_rename", {
+          paneId: activeStats.backendPaneId,
+          epoch: activeStats.epoch,
+          entryId: action.entry.entry_id,
+          newName: action.value,
+        });
+      } else if (action.kind === "delete") {
+        await invoke("sftp_delete", {
+          paneId: activeStats.backendPaneId,
+          epoch: activeStats.epoch,
+          entryId: action.entry.entry_id,
+        });
+      }
+      await loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath);
+    } catch (e) {
+      setSftpError(String(e));
+    }
+  };
+
+  const handleReconnectActiveSsh = useCallback(() => {
+    if (!activeTab || !activePaneId || !activeSsh) return;
+    // Replace the active SSH pane with a fresh pane ID carrying the same connection spec
+    const findPane = (node: SplitNode): PaneDescriptor | null => {
+      if (node.type === "pane") return node.pane.id === activePaneId ? node.pane : null;
+      return findPane(node.first) ?? findPane(node.second);
+    };
+    const current = findPane(activeTab.root);
+    if (!current || current.kind !== "ssh" || !current.sshSpec) return;
+
+    const freshId = nextId("pane");
+    const freshPane: PaneDescriptor = { ...current, id: freshId };
+    const replaceNode = (node: SplitNode): SplitNode => {
+      if (node.type === "pane") {
+        return node.pane.id === activePaneId ? { type: "pane", pane: freshPane } : node;
+      }
+      return { ...node, first: replaceNode(node.first), second: replaceNode(node.second) };
+    };
+
+    controller.disposePane(activePaneId);
+    setStatsMap((prev) => {
+      const next = { ...prev };
+      delete next[activePaneId];
+      return next;
+    });
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTab.id ? { ...t, root: replaceNode(t.root), activePaneId: freshId } : t
+      )
+    );
+  }, [activePaneId, activeSsh, activeTab, controller]);
+
   const profileById = useMemo(() => {
     const m = new Map<string, SshProfile>();
     for (const p of profiles) m.set(p.id, p);
@@ -896,14 +1003,29 @@ export function App() {
     return sections;
   }, [filteredProfiles]);
 
-  const triggerProfileConnect = (p: SshProfile, mode: "tab" | "split" = "tab") => {
+  const triggerProfileConnect = async (p: SshProfile, mode: "tab" | "split" = "tab") => {
     const jumpProfile = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
-    const needsSecret = p.auth_method === "password" || jumpProfile?.auth_method === "password";
+    let targetHasSaved = false;
+    let jumpHasSaved = false;
+    if (p.auth_method === "password") {
+      targetHasSaved = await invoke<boolean>("has_profile_secret", { profileId: p.id }).catch(
+        () => false
+      );
+    }
+    if (jumpProfile?.auth_method === "password") {
+      jumpHasSaved = await invoke<boolean>("has_profile_secret", {
+        profileId: jumpProfile.id,
+      }).catch(() => false);
+    }
+    const needsSecret =
+      (p.auth_method === "password" && !targetHasSaved) ||
+      (jumpProfile?.auth_method === "password" && !jumpHasSaved);
     if (needsSecret) {
       setConnectPromptProfile(p);
       setConnectPromptMode(mode);
       setConnectSecret("");
       setConnectJumpSecret("");
+      setSaveToKeychain(false);
     } else if (mode === "split") {
       openSshInSplit(p);
     } else {
@@ -1153,7 +1275,7 @@ export function App() {
                                   </button>
                                   <button
                                     className="session-main"
-                                    onClick={() => triggerProfileConnect(p, "tab")}
+                                    onClick={() => void triggerProfileConnect(p, "tab")}
                                   >
                                     <div className="session-name">
                                       <span>{p.name}</span>
@@ -1166,7 +1288,7 @@ export function App() {
                                   <button
                                     className="icon-btn"
                                     title="Open in Split Pane"
-                                    onClick={() => triggerProfileConnect(p, "split")}
+                                    onClick={() => void triggerProfileConnect(p, "split")}
                                   >
                                     ◫
                                   </button>
@@ -1200,8 +1322,8 @@ export function App() {
                       <div className="sftp-meta">
                         Epoch #{activeStats.epoch} · {activeSsh.sftpStatusNote}
                       </div>
-                      {activeSsh.sftpReady && (
-                        <div className="sftp-follow-row">
+                      <div className="sftp-follow-row">
+                        {activeSsh.sftpReady && (
                           <button
                             className={`tb-btn ${sftpFollow ? "btn-active" : ""}`}
                             onClick={() => {
@@ -1212,9 +1334,18 @@ export function App() {
                           >
                             Follow: {sftpFollow ? "ON" : "OFF"}
                           </button>
-                          <span className="follow-status" title={followStatus}>
-                            {followStatus}
-                          </span>
+                        )}
+                        <button
+                          className="tb-btn"
+                          title="Reconnect this SSH pane"
+                          onClick={handleReconnectActiveSsh}
+                        >
+                          Reconnect
+                        </button>
+                      </div>
+                      {activeSsh.sftpReady && (
+                        <div className="follow-status" style={{ marginTop: 4 }} title={followStatus}>
+                          {followStatus}
                         </div>
                       )}
                     </div>
@@ -1262,9 +1393,15 @@ export function App() {
 
                         <div className="panel-toolbar">
                           <button className="tb-btn btn-primary" onClick={handleUploadFile}>
-                            Upload File
+                            Upload
                           </button>
-                          <span className="follow-status">or drag from Finder</span>
+                          <button
+                            className="tb-btn"
+                            title="Create remote directory"
+                            onClick={() => setSftpAction({ kind: "mkdir", value: "" })}
+                          >
+                            + Folder
+                          </button>
                           {transfer && (
                             <button
                               className="tb-btn"
@@ -1320,6 +1457,26 @@ export function App() {
                                     ⬇
                                   </button>
                                 )}
+                                <button
+                                  className="icon-btn"
+                                  title="Rename"
+                                  onClick={() =>
+                                    setSftpAction({
+                                      kind: "rename",
+                                      entry,
+                                      value: entry.display_name,
+                                    })
+                                  }
+                                >
+                                  ✎
+                                </button>
+                                <button
+                                  className="icon-btn"
+                                  title="Delete"
+                                  onClick={() => setSftpAction({ kind: "delete", entry })}
+                                >
+                                  ×
+                                </button>
                               </div>
                             ))
                           )}
@@ -1516,25 +1673,130 @@ export function App() {
                 }}
               />
             )}
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={saveToKeychain}
+                onChange={(e) => setSaveToKeychain(e.target.checked)}
+              />
+              Save in macOS Keychain (never stored in SQLite)
+            </label>
             <div className="modal-actions">
               <button className="tb-btn" onClick={() => setConnectPromptProfile(null)}>
                 Cancel
               </button>
               <button
                 className="tb-btn btn-primary"
-                onClick={() => {
+                onClick={async () => {
                   const p = connectPromptProfile;
                   const mode = connectPromptMode;
                   const sec = connectSecret;
                   const jSec = connectJumpSecret;
+                  const shouldSave = saveToKeychain;
                   setConnectPromptProfile(null);
                   setConnectSecret("");
                   setConnectJumpSecret("");
+                  if (shouldSave && sec) {
+                    await invoke("save_profile_secret", { profileId: p.id, secret: sec }).catch(
+                      () => {}
+                    );
+                  }
+                  if (shouldSave && jSec && p.jump_profile_id) {
+                    await invoke("save_profile_secret", {
+                      profileId: p.jump_profile_id,
+                      secret: jSec,
+                    }).catch(() => {});
+                  }
                   if (mode === "split") openSshInSplit(p, sec || undefined, jSec || undefined);
                   else openSshTab(p, sec || undefined, jSec || undefined);
                 }}
               >
                 Connect
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* B08/B09: Keyboard-Interactive / OTP Multi-Factor Authentication Modal */}
+      {kbdChallenge && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>{kbdChallenge.name || "SSH Verification Required"}</h3>
+            <p>
+              {kbdChallenge.user}@{kbdChallenge.host}:{kbdChallenge.port}
+              {kbdChallenge.instructions ? ` — ${kbdChallenge.instructions}` : ""}
+            </p>
+            {kbdChallenge.prompts.map((pr, idx) => (
+              <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 12 }}>{pr.text}</span>
+                <input
+                  type={pr.echo ? "text" : "password"}
+                  autoFocus={idx === 0}
+                  className="input-sm"
+                  value={kbdAnswers[idx] ?? ""}
+                  onChange={(e) => {
+                    const next = [...kbdAnswers];
+                    next[idx] = e.target.value;
+                    setKbdAnswers(next);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && idx === kbdChallenge.prompts.length - 1) {
+                      void handleAnswerKbd(true);
+                    }
+                  }}
+                />
+              </div>
+            ))}
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => void handleAnswerKbd(false)}>
+                Cancel
+              </button>
+              <button className="tb-btn btn-primary" onClick={() => void handleAnswerKbd(true)}>
+                Submit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SFTP mkdir / rename / delete confirmation modal */}
+      {sftpAction && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>
+              {sftpAction.kind === "mkdir"
+                ? "New Remote Folder"
+                : sftpAction.kind === "rename"
+                ? `Rename ${sftpAction.entry.display_name}`
+                : `Delete ${sftpAction.entry.display_name}?`}
+            </h3>
+            {sftpAction.kind === "delete" ? (
+              <p>
+                This will permanently remove <strong>{sftpAction.entry.display_name}</strong> on{" "}
+                {activeSsh?.host} (directories must be empty; no recursive delete).
+              </p>
+            ) : (
+              <input
+                autoFocus
+                className="input-sm"
+                placeholder={sftpAction.kind === "mkdir" ? "folder-name" : "new-name"}
+                value={sftpAction.value}
+                onChange={(e) => setSftpAction({ ...sftpAction, value: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleConfirmSftpAction();
+                }}
+              />
+            )}
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setSftpAction(null)}>
+                Cancel
+              </button>
+              <button
+                className={`tb-btn ${sftpAction.kind === "delete" ? "btn-danger" : "btn-primary"}`}
+                onClick={() => void handleConfirmSftpAction()}
+              >
+                {sftpAction.kind === "delete" ? "Delete" : "Confirm"}
               </button>
             </div>
           </div>

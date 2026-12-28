@@ -28,6 +28,7 @@ const LIGHT_THEME: ITheme = {
 };
 
 export interface SshConnectSpec {
+  profile_id?: string;
   host: string;
   port: number;
   username: string;
@@ -335,6 +336,7 @@ export class TerminalController {
           `\x1b[36mConnecting to ${sshSpec.username}@${sshSpec.host}:${sshSpec.port}${viaNote}...\x1b[0m`
         );
         const connected = await invoke<SshPaneConnected>("connect_ssh_pane", {
+          profileId: sshSpec.profile_id ?? null,
           host: sshSpec.host,
           port: sshSpec.port,
           username: sshSpec.username,
