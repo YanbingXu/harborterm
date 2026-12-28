@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-connect-ssh-pane"
+description = "Enables the connect_ssh_pane command without any pre-configured scope."
+commands.allow = ["connect_ssh_pane"]
+
+[[permission]]
+identifier = "deny-connect-ssh-pane"
+description = "Denies the connect_ssh_pane command without any pre-configured scope."
+commands.deny = ["connect_ssh_pane"]

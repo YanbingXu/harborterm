@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-answer-kbd-interactive"
+description = "Enables the answer_kbd_interactive command without any pre-configured scope."
+commands.allow = ["answer_kbd_interactive"]
+
+[[permission]]
+identifier = "deny-answer-kbd-interactive"
+description = "Denies the answer_kbd_interactive command without any pre-configured scope."
+commands.deny = ["answer_kbd_interactive"]

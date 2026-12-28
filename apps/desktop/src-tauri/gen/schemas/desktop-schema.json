@@ -177,6 +177,366 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the ack_local_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ack-local-bytes",
+          "markdownDescription": "Enables the ack_local_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the ack_ssh_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ack-ssh-bytes",
+          "markdownDescription": "Enables the ack_ssh_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the answer_host_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-answer-host-key",
+          "markdownDescription": "Enables the answer_host_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the answer_kbd_interactive command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-answer-kbd-interactive",
+          "markdownDescription": "Enables the answer_kbd_interactive command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-local-pane",
+          "markdownDescription": "Enables the close_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-ssh-pane",
+          "markdownDescription": "Enables the close_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the connect_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-connect-ssh-pane",
+          "markdownDescription": "Enables the connect_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-local-pane",
+          "markdownDescription": "Enables the create_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-profile",
+          "markdownDescription": "Enables the delete_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-profile-secret",
+          "markdownDescription": "Enables the delete_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the has_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-has-profile-secret",
+          "markdownDescription": "Enables the has_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_ssh_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-ssh-config",
+          "markdownDescription": "Enables the import_ssh_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-profiles",
+          "markdownDescription": "Enables the list_profiles command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_download_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-download-path",
+          "markdownDescription": "Enables the pick_download_path command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_upload_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-upload-file",
+          "markdownDescription": "Enables the pick_upload_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resize_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resize-local-pane",
+          "markdownDescription": "Enables the resize_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resize_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resize-ssh-pane",
+          "markdownDescription": "Enables the resize_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-profile-secret",
+          "markdownDescription": "Enables the save_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-cancel",
+          "markdownDescription": "Enables the sftp_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-delete",
+          "markdownDescription": "Enables the sftp_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-download",
+          "markdownDescription": "Enables the sftp_download command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-list",
+          "markdownDescription": "Enables the sftp_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_mkdir command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-mkdir",
+          "markdownDescription": "Enables the sftp_mkdir command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-rename",
+          "markdownDescription": "Enables the sftp_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the sftp_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sftp-upload",
+          "markdownDescription": "Enables the sftp_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the start_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-local-pane",
+          "markdownDescription": "Enables the start_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the toggle_favorite command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-toggle-favorite",
+          "markdownDescription": "Enables the toggle_favorite command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the upsert_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-upsert-profile",
+          "markdownDescription": "Enables the upsert_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the write_local_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-write-local-input",
+          "markdownDescription": "Enables the write_local_input command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the write_ssh_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-write-ssh-input",
+          "markdownDescription": "Enables the write_ssh_input command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ack_local_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ack-local-bytes",
+          "markdownDescription": "Denies the ack_local_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ack_ssh_bytes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ack-ssh-bytes",
+          "markdownDescription": "Denies the ack_ssh_bytes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the answer_host_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-answer-host-key",
+          "markdownDescription": "Denies the answer_host_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the answer_kbd_interactive command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-answer-kbd-interactive",
+          "markdownDescription": "Denies the answer_kbd_interactive command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-local-pane",
+          "markdownDescription": "Denies the close_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-ssh-pane",
+          "markdownDescription": "Denies the close_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the connect_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-connect-ssh-pane",
+          "markdownDescription": "Denies the connect_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-local-pane",
+          "markdownDescription": "Denies the create_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-profile",
+          "markdownDescription": "Denies the delete_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-profile-secret",
+          "markdownDescription": "Denies the delete_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the has_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-has-profile-secret",
+          "markdownDescription": "Denies the has_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_ssh_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-ssh-config",
+          "markdownDescription": "Denies the import_ssh_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_profiles command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-profiles",
+          "markdownDescription": "Denies the list_profiles command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_download_path command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-download-path",
+          "markdownDescription": "Denies the pick_download_path command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_upload_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-upload-file",
+          "markdownDescription": "Denies the pick_upload_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resize_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resize-local-pane",
+          "markdownDescription": "Denies the resize_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resize_ssh_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resize-ssh-pane",
+          "markdownDescription": "Denies the resize_ssh_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_profile_secret command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-profile-secret",
+          "markdownDescription": "Denies the save_profile_secret command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-cancel",
+          "markdownDescription": "Denies the sftp_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_delete command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-delete",
+          "markdownDescription": "Denies the sftp_delete command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-download",
+          "markdownDescription": "Denies the sftp_download command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-list",
+          "markdownDescription": "Denies the sftp_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_mkdir command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-mkdir",
+          "markdownDescription": "Denies the sftp_mkdir command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_rename command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-rename",
+          "markdownDescription": "Denies the sftp_rename command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sftp_upload command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sftp-upload",
+          "markdownDescription": "Denies the sftp_upload command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_local_pane command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-local-pane",
+          "markdownDescription": "Denies the start_local_pane command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the toggle_favorite command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-toggle-favorite",
+          "markdownDescription": "Denies the toggle_favorite command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the upsert_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-upsert-profile",
+          "markdownDescription": "Denies the upsert_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the write_local_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-write-local-input",
+          "markdownDescription": "Denies the write_local_input command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the write_ssh_input command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-write-ssh-input",
+          "markdownDescription": "Denies the write_ssh_input command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

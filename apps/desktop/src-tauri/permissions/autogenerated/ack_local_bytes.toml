@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ack-local-bytes"
+description = "Enables the ack_local_bytes command without any pre-configured scope."
+commands.allow = ["ack_local_bytes"]
+
+[[permission]]
+identifier = "deny-ack-local-bytes"
+description = "Denies the ack_local_bytes command without any pre-configured scope."
+commands.deny = ["ack_local_bytes"]
