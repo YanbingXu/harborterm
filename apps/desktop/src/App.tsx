@@ -5,14 +5,22 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AuthMethodKind,
-  PaneKind,
   PaneStats,
   SshConnectSpec,
   TerminalController,
   ThemeMode,
 } from "./terminalController";
+import {
+  countPanes,
+  findFirstPaneId,
+  PaneDescriptor,
+  removePaneFromTree,
+  SplitDirection,
+  SplitNode,
+  splitPaneInTree,
+  updateSplitRatio,
+} from "./splitTree";
 
-type SplitDirection = "none" | "horizontal" | "vertical";
 type SidebarMode = "sessions" | "sftp";
 
 interface SshProfile {
@@ -34,17 +42,10 @@ interface SshConfigImportReport {
   warnings: string[];
 }
 
-interface PaneDescriptor {
-  id: string;
-  kind: PaneKind;
-  sshSpec?: SshConnectSpec;
-}
-
 interface TabModel {
   id: string;
   title: string;
-  split: SplitDirection;
-  panes: PaneDescriptor[];
+  root: SplitNode;
   activePaneId: string;
 }
 
@@ -92,14 +93,20 @@ function PaneSurface({
   pane,
   isActive,
   visible,
+  showHeader,
   controller,
   onFocus,
+  onSplit,
+  onClose,
 }: {
   pane: PaneDescriptor;
   isActive: boolean;
   visible: boolean;
+  showHeader: boolean;
   controller: TerminalController;
   onFocus: (paneId: string) => void;
+  onSplit: (paneId: string, direction: SplitDirection) => void;
+  onClose: (paneId: string) => void;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
 
@@ -127,7 +134,155 @@ function PaneSurface({
         controller.focusPane(pane.id);
       }}
     >
+      {showHeader && (
+        <div className="pane-header">
+          <span className="pane-header-title" title={pane.title}>
+            {pane.kind === "ssh" ? "● " : ""}
+            {pane.title}
+          </span>
+          <div className="pane-header-actions">
+            <button
+              className="pane-mini-btn"
+              title="Split Horizontally (⌘D)"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSplit(pane.id, "horizontal");
+              }}
+            >
+              ◫
+            </button>
+            <button
+              className="pane-mini-btn"
+              title="Split Vertically (⇧⌘D)"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSplit(pane.id, "vertical");
+              }}
+            >
+              ⬓
+            </button>
+            <button
+              className="pane-mini-btn close"
+              title="Close Pane (⌘W)"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose(pane.id);
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       <div className="pane-host" ref={hostRef} />
+    </div>
+  );
+}
+
+function SplitTreeView({
+  node,
+  activePaneId,
+  visible,
+  showHeaders,
+  controller,
+  onFocus,
+  onSplit,
+  onClose,
+  onResizeSplit,
+}: {
+  node: SplitNode;
+  activePaneId: string;
+  visible: boolean;
+  showHeaders: boolean;
+  controller: TerminalController;
+  onFocus: (paneId: string) => void;
+  onSplit: (paneId: string, direction: SplitDirection) => void;
+  onClose: (paneId: string) => void;
+  onResizeSplit: (splitId: string, ratio: number) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  if (node.type === "pane") {
+    return (
+      <PaneSurface
+        key={node.pane.id}
+        pane={node.pane}
+        isActive={visible && node.pane.id === activePaneId}
+        visible={visible}
+        showHeader={showHeaders}
+        controller={controller}
+        onFocus={onFocus}
+        onSplit={onSplit}
+        onClose={onClose}
+      />
+    );
+  }
+
+  const isHorizontal = node.direction === "horizontal";
+
+  const handleMouseDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const container = containerRef.current;
+    if (!container) return;
+    setDragging(true);
+    const rect = container.getBoundingClientRect();
+
+    const onMove = (ev: MouseEvent) => {
+      const ratio = isHorizontal
+        ? (ev.clientX - rect.left) / Math.max(1, rect.width)
+        : (ev.clientY - rect.top) / Math.max(1, rect.height);
+      onResizeSplit(node.id, ratio);
+    };
+    const onUp = () => {
+      setDragging(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const firstPct = `${(node.ratio * 100).toFixed(3)}%`;
+  const secondPct = `${((1 - node.ratio) * 100).toFixed(3)}%`;
+
+  return (
+    <div
+      ref={containerRef}
+      className={`split-container ${isHorizontal ? "split-horizontal" : "split-vertical"}`}
+    >
+      <div className="split-child" style={{ flexBasis: firstPct, flexGrow: 0, flexShrink: 0 }}>
+        <SplitTreeView
+          node={node.first}
+          activePaneId={activePaneId}
+          visible={visible}
+          showHeaders={showHeaders}
+          controller={controller}
+          onFocus={onFocus}
+          onSplit={onSplit}
+          onClose={onClose}
+          onResizeSplit={onResizeSplit}
+        />
+      </div>
+      <div
+        className={`split-divider ${
+          isHorizontal ? "split-divider-horizontal" : "split-divider-vertical"
+        } ${dragging ? "dragging" : ""}`}
+        onMouseDown={handleMouseDown}
+      />
+      <div className="split-child" style={{ flexBasis: secondPct, flexGrow: 1, flexShrink: 1 }}>
+        <SplitTreeView
+          node={node.second}
+          activePaneId={activePaneId}
+          visible={visible}
+          showHeaders={showHeaders}
+          controller={controller}
+          onFocus={onFocus}
+          onSplit={onSplit}
+          onClose={onClose}
+          onResizeSplit={onResizeSplit}
+        />
+      </div>
     </div>
   );
 }
@@ -156,6 +311,7 @@ export function App() {
 
   // Password / Passphrase connect modal (supports target + optional jump secret)
   const [connectPromptProfile, setConnectPromptProfile] = useState<SshProfile | null>(null);
+  const [connectPromptMode, setConnectPromptMode] = useState<"tab" | "split">("tab");
   const [connectSecret, setConnectSecret] = useState("");
   const [connectJumpSecret, setConnectJumpSecret] = useState("");
 
@@ -199,8 +355,7 @@ export function App() {
     {
       id: "tab-1",
       title: "Local zsh",
-      split: "none",
-      panes: [{ id: "pane-1", kind: "local" }],
+      root: { type: "pane", pane: { id: "pane-1", title: "Local zsh", kind: "local" } },
       activePaneId: "pane-1",
     },
   ]);
@@ -367,8 +522,10 @@ export function App() {
       {
         id: tabId,
         title: `Local zsh ${prev.length + 1}`,
-        split: "none",
-        panes: [{ id: paneId, kind: "local" }],
+        root: {
+          type: "pane",
+          pane: { id: paneId, title: `Local zsh ${prev.length + 1}`, kind: "local" },
+        },
         activePaneId: paneId,
       },
     ]);
@@ -378,6 +535,7 @@ export function App() {
   const openSshTab = useCallback((profile: SshProfile, secret?: string, jumpSecret?: string) => {
     const tabId = nextId("tab");
     const paneId = nextId("pane");
+    const title = profile.name || `${profile.username}@${profile.host}`;
     const spec: SshConnectSpec = {
       host: profile.host,
       port: profile.port,
@@ -392,27 +550,38 @@ export function App() {
       ...prev,
       {
         id: tabId,
-        title: profile.name || `${profile.username}@${profile.host}`,
-        split: "none",
-        panes: [{ id: paneId, kind: "ssh", sshSpec: spec }],
+        title,
+        root: { type: "pane", pane: { id: paneId, title, kind: "ssh", sshSpec: spec } },
         activePaneId: paneId,
       },
     ]);
     setActiveTabId(tabId);
   }, []);
 
-  const splitActiveTab = useCallback(
-    (direction: "horizontal" | "vertical") => {
+  const openSshInSplit = useCallback(
+    (profile: SshProfile, secret?: string, jumpSecret?: string) => {
+      const paneId = nextId("pane");
+      const splitId = nextId("split");
+      const title = profile.name || `${profile.username}@${profile.host}`;
+      const spec: SshConnectSpec = {
+        host: profile.host,
+        port: profile.port,
+        username: profile.username,
+        auth_method: profile.auth_method,
+        key_path: profile.key_path ?? undefined,
+        secret,
+        jump_profile_id: profile.jump_profile_id ?? undefined,
+        jump_secret: jumpSecret,
+      };
+      const newPane: PaneDescriptor = { id: paneId, title, kind: "ssh", sshSpec: spec };
       setTabs((prev) =>
         prev.map((tab) => {
           if (tab.id !== activeTabId) return tab;
-          if (tab.panes.length >= 2) return { ...tab, split: direction };
-          const secondPane: PaneDescriptor = { id: nextId("pane"), kind: "local" };
+          if (countPanes(tab.root) >= 16) return tab;
           return {
             ...tab,
-            split: direction,
-            panes: [...tab.panes, secondPane],
-            activePaneId: secondPane.id,
+            root: splitPaneInTree(tab.root, tab.activePaneId, "horizontal", newPane, splitId),
+            activePaneId: paneId,
           };
         })
       );
@@ -420,42 +589,84 @@ export function App() {
     [activeTabId]
   );
 
-  const closeActivePane = useCallback(() => {
-    const idx = tabs.findIndex((t) => t.id === activeTabId);
-    if (idx === -1) return;
-    const tab = tabs[idx];
-    const paneToClose = tab.activePaneId;
-
-    controller.disposePane(paneToClose);
-    setStatsMap((prev) => {
-      const next = { ...prev };
-      delete next[paneToClose];
-      return next;
-    });
-
-    if (tab.panes.length > 1) {
-      const remaining = tab.panes.filter((p) => p.id !== paneToClose);
+  const splitPane = useCallback(
+    (tabId: string, targetPaneId: string, direction: SplitDirection) => {
+      const paneId = nextId("pane");
+      const splitId = nextId("split");
+      const newPane: PaneDescriptor = { id: paneId, title: "Local zsh", kind: "local" };
       setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tab.id
-            ? { ...t, split: "none", panes: remaining, activePaneId: remaining[0].id }
-            : t
-        )
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          if (countPanes(tab.root) >= 16) return tab;
+          return {
+            ...tab,
+            root: splitPaneInTree(tab.root, targetPaneId, direction, newPane, splitId),
+            activePaneId: paneId,
+          };
+        })
       );
-      return;
-    }
+    },
+    []
+  );
 
-    if (tabs.length === 1) {
-      const fresh: PaneDescriptor = { id: nextId("pane"), kind: "local" };
-      setTabs([{ ...tab, title: "Local zsh", panes: [fresh], activePaneId: fresh.id, split: "none" }]);
-      return;
-    }
+  const splitActiveTab = useCallback(
+    (direction: SplitDirection) => {
+      if (!activeTab) return;
+      splitPane(activeTab.id, activeTab.activePaneId, direction);
+    },
+    [activeTab, splitPane]
+  );
 
-    const nextTabs = tabs.filter((t) => t.id !== tab.id);
-    const fallbackTab = nextTabs[Math.max(0, idx - 1)];
-    setTabs(nextTabs);
-    setActiveTabId(fallbackTab.id);
-  }, [activeTabId, controller, tabs]);
+  const closePaneInTab = useCallback(
+    (tabId: string, paneToClose: string) => {
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const tab = tabs[idx];
+
+      controller.disposePane(paneToClose);
+      setStatsMap((prev) => {
+        const next = { ...prev };
+        delete next[paneToClose];
+        return next;
+      });
+
+      const remainingRoot = removePaneFromTree(tab.root, paneToClose);
+      if (remainingRoot) {
+        const nextActive =
+          tab.activePaneId === paneToClose ? findFirstPaneId(remainingRoot) : tab.activePaneId;
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tab.id ? { ...t, root: remainingRoot, activePaneId: nextActive } : t
+          )
+        );
+        return;
+      }
+
+      if (tabs.length === 1) {
+        const freshId = nextId("pane");
+        setTabs([
+          {
+            ...tab,
+            title: "Local zsh",
+            root: { type: "pane", pane: { id: freshId, title: "Local zsh", kind: "local" } },
+            activePaneId: freshId,
+          },
+        ]);
+        return;
+      }
+
+      const nextTabs = tabs.filter((t) => t.id !== tab.id);
+      const fallbackTab = nextTabs[Math.max(0, idx - 1)];
+      setTabs(nextTabs);
+      setActiveTabId(fallbackTab.id);
+    },
+    [controller, tabs]
+  );
+
+  const closeActivePane = useCallback(() => {
+    if (!activeTab) return;
+    closePaneInTab(activeTab.id, activeTab.activePaneId);
+  }, [activeTab, closePaneInTab]);
 
   const openFindBar = useCallback(() => {
     setFindOpen(true);
@@ -685,13 +896,16 @@ export function App() {
     return sections;
   }, [filteredProfiles]);
 
-  const triggerProfileConnect = (p: SshProfile) => {
+  const triggerProfileConnect = (p: SshProfile, mode: "tab" | "split" = "tab") => {
     const jumpProfile = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
     const needsSecret = p.auth_method === "password" || jumpProfile?.auth_method === "password";
     if (needsSecret) {
       setConnectPromptProfile(p);
+      setConnectPromptMode(mode);
       setConnectSecret("");
       setConnectJumpSecret("");
+    } else if (mode === "split") {
+      openSshInSplit(p);
     } else {
       openSshTab(p);
     }
@@ -716,15 +930,19 @@ export function App() {
           ☰
         </button>
         <div className="tab-strip">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              className={`tab-item ${tab.id === activeTab?.id ? "tab-active" : ""}`}
-              onClick={() => setActiveTabId(tab.id)}
-            >
-              {tab.title}
-            </button>
-          ))}
+          {tabs.map((tab) => {
+            const paneTotal = countPanes(tab.root);
+            return (
+              <button
+                key={tab.id}
+                className={`tab-item ${tab.id === activeTab?.id ? "tab-active" : ""}`}
+                onClick={() => setActiveTabId(tab.id)}
+              >
+                {tab.title}
+                {paneTotal > 1 ? ` (${paneTotal})` : ""}
+              </button>
+            );
+          })}
           <button className="tb-btn" title="New Local Tab (⌘T)" onClick={createLocalTab}>
             +
           </button>
@@ -935,7 +1153,7 @@ export function App() {
                                   </button>
                                   <button
                                     className="session-main"
-                                    onClick={() => triggerProfileConnect(p)}
+                                    onClick={() => triggerProfileConnect(p, "tab")}
                                   >
                                     <div className="session-name">
                                       <span>{p.name}</span>
@@ -944,6 +1162,13 @@ export function App() {
                                     <div className="session-sub">
                                       {p.username}@{p.host}:{p.port}
                                     </div>
+                                  </button>
+                                  <button
+                                    className="icon-btn"
+                                    title="Open in Split Pane"
+                                    onClick={() => triggerProfileConnect(p, "split")}
+                                  >
+                                    ◫
                                   </button>
                                   <button
                                     className="icon-btn"
@@ -1165,26 +1390,34 @@ export function App() {
 
           {tabs.map((tab) => {
             const isTabVisible = tab.id === activeTab?.id;
+            const showHeaders = countPanes(tab.root) > 1;
             return (
               <div
                 key={tab.id}
-                className={`tab-workspace split-${tab.split}`}
+                className="tab-workspace"
                 style={{ display: isTabVisible ? "flex" : "none" }}
               >
-                {tab.panes.map((pane) => (
-                  <PaneSurface
-                    key={pane.id}
-                    pane={pane}
-                    isActive={isTabVisible && pane.id === tab.activePaneId}
-                    visible={isTabVisible}
-                    controller={controller}
-                    onFocus={(pid) => {
-                      setTabs((prev) =>
-                        prev.map((t) => (t.id === tab.id ? { ...t, activePaneId: pid } : t))
-                      );
-                    }}
-                  />
-                ))}
+                <SplitTreeView
+                  node={tab.root}
+                  activePaneId={tab.activePaneId}
+                  visible={isTabVisible}
+                  showHeaders={showHeaders}
+                  controller={controller}
+                  onFocus={(pid) => {
+                    setTabs((prev) =>
+                      prev.map((t) => (t.id === tab.id ? { ...t, activePaneId: pid } : t))
+                    );
+                  }}
+                  onSplit={(pid, dir) => splitPane(tab.id, pid, dir)}
+                  onClose={(pid) => closePaneInTab(tab.id, pid)}
+                  onResizeSplit={(splitId, ratio) => {
+                    setTabs((prev) =>
+                      prev.map((t) =>
+                        t.id === tab.id ? { ...t, root: updateSplitRatio(t.root, splitId, ratio) } : t
+                      )
+                    );
+                  }}
+                />
               </div>
             );
           })}
@@ -1271,12 +1504,14 @@ export function App() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     const p = connectPromptProfile;
+                    const mode = connectPromptMode;
                     const sec = connectSecret;
                     const jSec = connectJumpSecret;
                     setConnectPromptProfile(null);
                     setConnectSecret("");
                     setConnectJumpSecret("");
-                    openSshTab(p, sec, jSec || undefined);
+                    if (mode === "split") openSshInSplit(p, sec, jSec || undefined);
+                    else openSshTab(p, sec, jSec || undefined);
                   }
                 }}
               />
@@ -1289,12 +1524,14 @@ export function App() {
                 className="tb-btn btn-primary"
                 onClick={() => {
                   const p = connectPromptProfile;
+                  const mode = connectPromptMode;
                   const sec = connectSecret;
                   const jSec = connectJumpSecret;
                   setConnectPromptProfile(null);
                   setConnectSecret("");
                   setConnectJumpSecret("");
-                  openSshTab(p, sec || undefined, jSec || undefined);
+                  if (mode === "split") openSshInSplit(p, sec || undefined, jSec || undefined);
+                  else openSshTab(p, sec || undefined, jSec || undefined);
                 }}
               >
                 Connect
