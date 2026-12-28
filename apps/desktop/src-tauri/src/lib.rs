@@ -1,8 +1,9 @@
 use harborterm_core::flow_control::FlowMetrics;
 use harborterm_core::protocol_ssh::Auth;
 use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
+use harborterm_core::ssh_config::{parse_ssh_config_file, SshConfigImportReport};
 use harborterm_core::ssh_manager::{
-    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, ProgressSink, SshManager,
+    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, ProgressSink, SshManager,
     SshPaneConnected,
 };
 use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
@@ -59,6 +60,69 @@ fn delete_profile(
 ) -> Result<bool, String> {
     let _ = verify_main_window(&window)?;
     state.profiles.delete_profile(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_favorite(
+    window: WebviewWindow,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let _ = verify_main_window(&window)?;
+    state.profiles.toggle_favorite(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_ssh_config(
+    window: WebviewWindow,
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SshConfigImportReport, String> {
+    let _ = verify_main_window(&window)?;
+    let home = std::env::var("HOME").ok();
+    let cfg_path = match path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let h = home
+                .as_deref()
+                .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+            PathBuf::from(h).join(".ssh/config")
+        }
+    };
+    let report = parse_ssh_config_file(&cfg_path, home.as_deref())?;
+    for profile in &report.imported {
+        state
+            .profiles
+            .upsert_profile(profile)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(report)
+}
+
+fn build_auth(
+    auth_method: AuthMethodKind,
+    secret: Option<String>,
+    key_path: Option<String>,
+) -> Result<Auth, String> {
+    match auth_method {
+        AuthMethodKind::Password => Ok(Auth::Password(secret.unwrap_or_default().into())),
+        AuthMethodKind::KeyFile => {
+            let p = key_path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "key_path is required for key_file auth".to_string())?;
+            Ok(Auth::KeyFile {
+                path: PathBuf::from(p),
+                passphrase: secret.filter(|s| !s.is_empty()).map(Into::into),
+            })
+        }
+        AuthMethodKind::Agent => {
+            let sock = std::env::var("SSH_AUTH_SOCK")
+                .map_err(|_| "SSH_AUTH_SOCK is not set for SSH Agent authentication".to_string())?;
+            Ok(Auth::Agent {
+                socket: PathBuf::from(sock),
+            })
+        }
+    }
 }
 
 // --- Local PTY Commands ---
@@ -163,6 +227,8 @@ async fn connect_ssh_pane(
     auth_method: AuthMethodKind,
     secret: Option<String>,
     key_path: Option<String>,
+    jump_profile_id: Option<String>,
+    jump_secret: Option<String>,
     rows: u16,
     cols: u16,
     on_frame: Channel<InvokeResponseBody>,
@@ -170,24 +236,24 @@ async fn connect_ssh_pane(
 ) -> Result<SshPaneConnected, String> {
     let label = verify_main_window(&window)?.to_string();
 
-    let auth = match auth_method {
-        AuthMethodKind::Password => Auth::Password(secret.unwrap_or_default().into()),
-        AuthMethodKind::KeyFile => {
-            let p = key_path
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "key_path is required for key_file auth".to_string())?;
-            Auth::KeyFile {
-                path: PathBuf::from(p),
-                passphrase: secret.filter(|s| !s.is_empty()).map(Into::into),
-            }
+    let auth = build_auth(auth_method, secret, key_path)?;
+
+    let jump = match jump_profile_id.filter(|s| !s.trim().is_empty()) {
+        Some(jid) => {
+            let jp = state
+                .profiles
+                .get_profile(&jid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("jump profile '{jid}' not found"))?;
+            let j_auth = build_auth(jp.auth_method, jump_secret, jp.key_path)?;
+            Some(JumpHopConfig {
+                host: jp.host,
+                port: jp.port,
+                username: jp.username,
+                auth: j_auth,
+            })
         }
-        AuthMethodKind::Agent => {
-            let sock = std::env::var("SSH_AUTH_SOCK")
-                .map_err(|_| "SSH_AUTH_SOCK is not set for SSH Agent authentication".to_string())?;
-            Auth::Agent {
-                socket: PathBuf::from(sock),
-            }
-        }
+        None => None,
     };
 
     let win_for_prompt = window.clone();
@@ -208,6 +274,7 @@ async fn connect_ssh_pane(
             port,
             username,
             auth,
+            jump,
             rows,
             cols,
             prompt_sink,
@@ -416,6 +483,8 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
         ],
     )?;
 
+    let find_item = MenuItem::with_id(app, "find-terminal", "Find...", true, Some("CmdOrCtrl+F"))?;
+
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
@@ -424,6 +493,8 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &find_item,
         ],
     )?;
 
@@ -468,6 +539,8 @@ pub fn run() {
             list_profiles,
             upsert_profile,
             delete_profile,
+            toggle_favorite,
+            import_ssh_config,
             create_local_pane,
             start_local_pane,
             write_local_input,

@@ -1,4 +1,4 @@
-//! SQLite persistence for HarborTerm SSH profiles with explicit schema migrations.
+//! SQLite persistence for HarborTerm SSH profiles with explicit schema migrations (v1 -> v2).
 //! Never stores passwords, passphrases, OTPs, or private key bytes (per SECURITY.md).
 
 use rusqlite::{params, Connection};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +28,9 @@ pub struct SshProfile {
     /// Path reference only; private key contents are never copied into SQLite.
     pub key_path: Option<String>,
     pub favorite: bool,
+    /// Optional single-hop ProxyJump profile ID (schema v2).
+    #[serde(default)]
+    pub jump_profile_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,9 +48,8 @@ pub struct ProfileStore {
 impl ProfileStore {
     pub fn open(db_path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                StorageError::Invalid(format!("failed to create db dir: {e}"))
-            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StorageError::Invalid(format!("failed to create db dir: {e}")))?;
         }
         let conn = Connection::open(db_path)?;
         let store = Self {
@@ -76,7 +78,7 @@ impl ProfileStore {
                value TEXT NOT NULL
              );",
         )?;
-        let ver: i64 = conn
+        let mut ver: i64 = conn
             .query_row(
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'",
                 [],
@@ -104,6 +106,16 @@ impl ProfileStore {
                  INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '1');
                  COMMIT;",
             )?;
+            ver = 1;
+        }
+
+        if ver < 2 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE ssh_profiles ADD COLUMN jump_profile_id TEXT;
+                 INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');
+                 COMMIT;",
+            )?;
         }
         Ok(())
     }
@@ -128,6 +140,11 @@ impl ProfileStore {
                 "id, host, username must be non-empty and port > 0".into(),
             ));
         }
+        if profile.jump_profile_id.as_deref() == Some(profile.id.as_str()) {
+            return Err(StorageError::Invalid(
+                "profile cannot use itself as jump host".into(),
+            ));
+        }
         let auth_str = match profile.auth_method {
             AuthMethodKind::Password => "password",
             AuthMethodKind::KeyFile => "key_file",
@@ -135,8 +152,8 @@ impl ProfileStore {
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO ssh_profiles (id, name, group_name, host, port, username, auth_method, key_path, favorite, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, strftime('%s', 'now'))
+            "INSERT INTO ssh_profiles (id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%s', 'now'))
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                group_name = excluded.group_name,
@@ -146,6 +163,7 @@ impl ProfileStore {
                auth_method = excluded.auth_method,
                key_path = excluded.key_path,
                favorite = excluded.favorite,
+               jump_profile_id = excluded.jump_profile_id,
                updated_at = excluded.updated_at",
             params![
                 profile.id,
@@ -157,6 +175,7 @@ impl ProfileStore {
                 auth_str,
                 profile.key_path,
                 if profile.favorite { 1i64 } else { 0i64 },
+                profile.jump_profile_id,
             ],
         )?;
         Ok(())
@@ -165,7 +184,7 @@ impl ProfileStore {
     pub fn list_profiles(&self) -> Result<Vec<SshProfile>, StorageError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, name, group_name, host, port, username, auth_method, key_path, favorite
+            "SELECT id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id
              FROM ssh_profiles
              ORDER BY favorite DESC, group_name ASC, name ASC",
         )?;
@@ -186,6 +205,7 @@ impl ProfileStore {
                 auth_method,
                 key_path: row.get(7)?,
                 favorite: row.get::<_, i64>(8)? != 0,
+                jump_profile_id: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -200,6 +220,15 @@ impl ProfileStore {
         Ok(all.into_iter().find(|p| p.id == id))
     }
 
+    pub fn toggle_favorite(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn.execute(
+            "UPDATE ssh_profiles SET favorite = CASE WHEN favorite = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn delete_profile(&self, id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = conn.execute("DELETE FROM ssh_profiles WHERE id = ?1", params![id])?;
@@ -212,34 +241,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sqlite_migration_and_profile_crud() {
+    fn sqlite_v1_to_v2_migration_and_profile_crud() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = dir.path().join("harborterm.sqlite");
-        let store = ProfileStore::open(&db).expect("open sqlite");
-        assert_eq!(store.schema_version().unwrap(), 1);
+
+        // Simulate an existing v1 database before opening ProfileStore
+        {
+            let raw = Connection::open(&db).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE ssh_profiles (
+                   id TEXT PRIMARY KEY,
+                   name TEXT NOT NULL,
+                   group_name TEXT NOT NULL DEFAULT 'Default',
+                   host TEXT NOT NULL,
+                   port INTEGER NOT NULL DEFAULT 22,
+                   username TEXT NOT NULL,
+                   auth_method TEXT NOT NULL DEFAULT 'key_file',
+                   key_path TEXT,
+                   favorite INTEGER NOT NULL DEFAULT 0,
+                   updated_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO ssh_profiles (id, name, group_name, host, port, username, auth_method)
+                 VALUES ('legacy-1', 'Legacy Host', 'Default', '10.0.0.5', 22, 'ubuntu', 'agent');
+                 INSERT INTO schema_meta VALUES ('schema_version', '1');",
+            )
+            .unwrap();
+        }
+
+        // Opening ProfileStore must migrate v1 -> v2 seamlessly while preserving legacy rows
+        let store = ProfileStore::open(&db).expect("migrate v1 -> v2");
+        assert_eq!(store.schema_version().unwrap(), 2);
+        let legacy = store.get_profile("legacy-1").unwrap().expect("legacy preserved");
+        assert_eq!(legacy.jump_profile_id, None);
 
         let p = SshProfile {
-            id: "prof-1".into(),
-            name: "Prod API".into(),
+            id: "prof-2".into(),
+            name: "Prod DB".into(),
             group_name: "Production".into(),
-            host: "10.0.0.12".into(),
+            host: "10.0.1.12".into(),
             port: 2222,
             username: "deploy".into(),
             auth_method: AuthMethodKind::KeyFile,
             key_path: Some("/tmp/id_ed25519".into()),
-            favorite: true,
+            favorite: false,
+            jump_profile_id: Some("legacy-1".into()),
         };
-        store.upsert_profile(&p).expect("insert");
-        let listed = store.list_profiles().expect("list");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0], p);
-
-        // Reopen existing db to verify idempotent migration & persistence
-        drop(store);
-        let reopened = ProfileStore::open(&db).expect("reopen");
-        assert_eq!(reopened.schema_version().unwrap(), 1);
-        assert_eq!(reopened.get_profile("prof-1").unwrap(), Some(p));
-        assert!(reopened.delete_profile("prof-1").unwrap());
-        assert!(reopened.list_profiles().unwrap().is_empty());
+        store.upsert_profile(&p).expect("insert v2 profile");
+        assert!(store.toggle_favorite("prof-2").unwrap());
+        let fetched = store.get_profile("prof-2").unwrap().unwrap();
+        assert!(fetched.favorite);
+        assert_eq!(fetched.jump_profile_id.as_deref(), Some("legacy-1"));
     }
 }

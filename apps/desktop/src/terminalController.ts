@@ -1,14 +1,31 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
+import { ITheme, Terminal } from "@xterm/xterm";
 
 const FRAME_HEADER_LEN = 36;
 const STATS_THROTTLE_MS = 100;
+const MAX_OSC7_BYTES = 4096;
 
 export type RendererMode = "default" | "webgl" | "fallback-default";
 export type PaneKind = "local" | "ssh";
 export type AuthMethodKind = "password" | "key_file" | "agent";
+export type ThemeMode = "dark" | "light";
+
+const DARK_THEME: ITheme = {
+  background: "#16181d",
+  foreground: "#e6edf3",
+  cursor: "#58a6ff",
+  selectionBackground: "rgba(88, 166, 255, 0.35)",
+};
+
+const LIGHT_THEME: ITheme = {
+  background: "#ffffff",
+  foreground: "#1f2328",
+  cursor: "#0969da",
+  selectionBackground: "rgba(9, 105, 218, 0.22)",
+};
 
 export interface SshConnectSpec {
   host: string;
@@ -17,6 +34,8 @@ export interface SshConnectSpec {
   auth_method: AuthMethodKind;
   secret?: string;
   key_path?: string;
+  jump_profile_id?: string;
+  jump_secret?: string;
 }
 
 export interface SshPaneConnected {
@@ -72,6 +91,7 @@ interface ManagedPane {
   streamGeneration: number;
   term: Terminal;
   fitAddon: FitAddon;
+  searchAddon: SearchAddon;
   webglAddon: WebglAddon | null;
   rendererMode: RendererMode;
   resizeObserver: ResizeObserver | null;
@@ -88,13 +108,38 @@ interface ManagedPane {
 
 const textEncoder = new TextEncoder();
 
+export function parseOsc7Uri(raw: string): { host: string; path: string } | null {
+  if (!raw || raw.length > MAX_OSC7_BYTES) return null;
+  // Reject control chars
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "file:") return null;
+    const decoded = decodeURIComponent(url.pathname);
+    if (!decoded || !decoded.startsWith("/")) return null;
+    if (/[\x00-\x1f\x7f]/.test(decoded)) return null;
+    return {
+      host: url.hostname || "",
+      path: decoded,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class TerminalController {
   private panes = new Map<string, ManagedPane>();
   private optionAsMeta = false;
+  private themeMode: ThemeMode = "dark";
   private onStatsChange?: (uiPaneId: string, stats: PaneStats) => void;
+  private onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void;
 
-  constructor(onStatsChange?: (uiPaneId: string, stats: PaneStats) => void) {
+  constructor(
+    onStatsChange?: (uiPaneId: string, stats: PaneStats) => void,
+    onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void
+  ) {
     this.onStatsChange = onStatsChange;
+    this.onOsc7Cwd = onOsc7Cwd;
   }
 
   setOptionAsMeta(enabled: boolean): void {
@@ -104,8 +149,41 @@ export class TerminalController {
     }
   }
 
+  setTheme(mode: ThemeMode): void {
+    this.themeMode = mode;
+    const theme = mode === "light" ? LIGHT_THEME : DARK_THEME;
+    for (const pane of this.panes.values()) {
+      pane.term.options.theme = theme;
+    }
+  }
+
   getRendererMode(uiPaneId: string): RendererMode {
     return this.panes.get(uiPaneId)?.rendererMode ?? "default";
+  }
+
+  findNext(uiPaneId: string, query: string, caseSensitive = false): boolean {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed || !query) return false;
+    return pane.searchAddon.findNext(query, { caseSensitive });
+  }
+
+  findPrevious(uiPaneId: string, query: string, caseSensitive = false): boolean {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed || !query) return false;
+    return pane.searchAddon.findPrevious(query, { caseSensitive });
+  }
+
+  clearSearch(uiPaneId: string): void {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed) return;
+    pane.searchAddon.clearDecorations();
+  }
+
+  pasteText(uiPaneId: string, text: string): void {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed || !text) return;
+    pane.term.paste(text);
+    pane.term.focus();
   }
 
   async attachPane(
@@ -140,19 +218,25 @@ export class TerminalController {
       cursorBlink: true,
       macOptionIsMeta: this.optionAsMeta,
       allowProposedApi: false,
-      theme: {
-        background: "#16181d",
-        foreground: "#e6edf3",
-        cursor: "#58a6ff",
-        selectionBackground: "rgba(88, 166, 255, 0.35)",
-      },
+      theme: this.themeMode === "light" ? LIGHT_THEME : DARK_THEME,
     });
 
     const fitAddon = new FitAddon();
+    const searchAddon = new SearchAddon();
     term.loadAddon(fitAddon);
+    term.loadAddon(searchAddon);
     container.innerHTML = "";
     term.open(container);
     fitAddon.fit();
+
+    // M4: Strictly validated OSC 7 current working directory listener (never executes commands)
+    term.parser.registerOscHandler(7, (data: string) => {
+      const parsed = parseOsc7Uri(data);
+      if (parsed && !managed.disposed) {
+        this.onOsc7Cwd?.(uiPaneId, parsed.host, parsed.path);
+      }
+      return true;
+    });
 
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return true;
@@ -163,7 +247,7 @@ export class TerminalController {
           return false;
         }
         if (lower === "v") return false;
-        if (["t", "d", "w", "k", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(lower)) {
+        if (["f", "t", "d", "w", "k", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(lower)) {
           return false;
         }
       }
@@ -178,6 +262,7 @@ export class TerminalController {
       streamGeneration: 0,
       term,
       fitAddon,
+      searchAddon,
       webglAddon: null,
       rendererMode: "default",
       resizeObserver: null,
@@ -245,7 +330,10 @@ export class TerminalController {
           onFrame,
         });
       } else if (sshSpec) {
-        term.writeln(`\x1b[36mConnecting to ${sshSpec.username}@${sshSpec.host}:${sshSpec.port}...\x1b[0m`);
+        const viaNote = sshSpec.jump_profile_id ? ` (via jump ${sshSpec.jump_profile_id})` : "";
+        term.writeln(
+          `\x1b[36mConnecting to ${sshSpec.username}@${sshSpec.host}:${sshSpec.port}${viaNote}...\x1b[0m`
+        );
         const connected = await invoke<SshPaneConnected>("connect_ssh_pane", {
           host: sshSpec.host,
           port: sshSpec.port,
@@ -253,6 +341,8 @@ export class TerminalController {
           authMethod: sshSpec.auth_method,
           secret: sshSpec.secret ?? null,
           keyPath: sshSpec.key_path ?? null,
+          jumpProfileId: sshSpec.jump_profile_id ?? null,
+          jumpSecret: sshSpec.jump_secret ?? null,
           rows: term.rows || 24,
           cols: term.cols || 80,
           onFrame,

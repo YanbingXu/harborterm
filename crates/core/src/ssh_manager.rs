@@ -41,6 +41,14 @@ pub enum HostKeyAnswer {
     Reject,
 }
 
+#[derive(Debug)]
+pub struct JumpHopConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: Auth,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SshPaneConnected {
     pub pane_id: u32,
@@ -123,6 +131,7 @@ struct SshPaneSession {
     epoch: u64,
     stream_generation: u64,
     session: Arc<SshSession>,
+    jump_session: Option<Arc<SshSession>>,
     writer: Arc<ShellWriter>,
     sftp: Option<Arc<SftpClient>>,
     flow: Arc<Mutex<FlowControlState>>,
@@ -180,6 +189,7 @@ impl SshManager {
         port: u16,
         username: String,
         auth: Auth,
+        jump: Option<JumpHopConfig>,
         rows: u16,
         cols: u16,
         prompt_sink: HostKeyPromptSink,
@@ -218,9 +228,26 @@ impl SshManager {
             user: username.clone(),
         };
 
-        let sess = SshSession::connect(&target, &auth, &opts)
-            .await
-            .map_err(format_ssh_error)?;
+        let (jump_session, sess) = if let Some(j) = jump {
+            let jump_target = Target {
+                host: j.host,
+                port: j.port,
+                user: j.username,
+            };
+            let j_sess = SshSession::connect(&jump_target, &j.auth, &opts)
+                .await
+                .map_err(|e| format!("jump host error: {}", format_ssh_error(e)))?;
+            let j_arc = Arc::new(j_sess);
+            let target_sess = SshSession::connect_via(j_arc.clone(), &target, &auth, &opts)
+                .await
+                .map_err(format_ssh_error)?;
+            (Some(j_arc), target_sess)
+        } else {
+            let target_sess = SshSession::connect(&target, &auth, &opts)
+                .await
+                .map_err(format_ssh_error)?;
+            (None, target_sess)
+        };
         let session = Arc::new(sess);
 
         let shell = session
@@ -261,6 +288,7 @@ impl SshManager {
             epoch,
             stream_generation,
             session,
+            jump_session,
             writer: Arc::new(shell_writer),
             sftp,
             flow: flow.clone(),
@@ -674,6 +702,9 @@ impl SshManager {
             pane.ack_notify.notify_waiters();
             let _ = pane.writer.close().await;
             let _ = pane.session.disconnect().await;
+            if let Some(jump) = &pane.jump_session {
+                let _ = jump.disconnect().await;
+            }
         }
     }
 

@@ -1,13 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AuthMethodKind,
   PaneKind,
   PaneStats,
   SshConnectSpec,
   TerminalController,
+  ThemeMode,
 } from "./terminalController";
 
 type SplitDirection = "none" | "horizontal" | "vertical";
@@ -23,6 +25,13 @@ interface SshProfile {
   auth_method: AuthMethodKind;
   key_path: string | null;
   favorite: boolean;
+  jump_profile_id: string | null;
+}
+
+interface SshConfigImportReport {
+  imported: SshProfile[];
+  skipped_directives: string[];
+  warnings: string[];
 }
 
 interface PaneDescriptor {
@@ -127,39 +136,62 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("sessions");
   const [optionAsMeta, setOptionAsMeta] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>("dark");
   const [statsMap, setStatsMap] = useState<Record<string, PaneStats>>({});
 
-  // SQLite Profiles
+  // SQLite Profiles (M2)
   const [profiles, setProfiles] = useState<SshProfile[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [draftName, setDraftName] = useState("");
+  const [draftGroup, setDraftGroup] = useState("Default");
   const [draftHost, setDraftHost] = useState("");
   const [draftPort, setDraftPort] = useState("22");
   const [draftUser, setDraftUser] = useState("");
   const [draftAuth, setDraftAuth] = useState<AuthMethodKind>("key_file");
   const [draftKeyPath, setDraftKeyPath] = useState("");
+  const [draftJumpId, setDraftJumpId] = useState("");
 
-  // Password / Passphrase connect modal
+  // Password / Passphrase connect modal (supports target + optional jump secret)
   const [connectPromptProfile, setConnectPromptProfile] = useState<SshProfile | null>(null);
   const [connectSecret, setConnectSecret] = useState("");
+  const [connectJumpSecret, setConnectJumpSecret] = useState("");
 
   // Host key verification modal (B01)
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null);
 
-  // Linked SFTP state
+  // M3: Terminal Find bar & Multi-line Paste Guard
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingPasteText, setPendingPasteText] = useState<string | null>(null);
+
+  // M4: Linked SFTP state + OSC 7 auto-follow + Drag & Drop
   const [sftpPath, setSftpPath] = useState("/");
   const [sftpPathInput, setSftpPathInput] = useState("/");
   const [sftpEntries, setSftpEntries] = useState<RemoteEntry[]>([]);
   const [sftpError, setSftpError] = useState<string | null>(null);
   const [sftpLoading, setSftpLoading] = useState(false);
   const [transfer, setTransfer] = useState<TransferProgressEvent | null>(null);
+  const [sftpFollow, setSftpFollow] = useState(true);
+  const [followStatus, setFollowStatus] = useState("OSC 7 Ready");
+  const [dragHovering, setDragHovering] = useState(false);
+
+  const osc7CallbackRef = useRef<(uiPaneId: string, host: string, path: string) => void>(() => {});
 
   const controllerRef = useRef<TerminalController | null>(null);
   if (!controllerRef.current) {
-    controllerRef.current = new TerminalController((uiPaneId, stats) => {
-      setStatsMap((prev) => ({ ...prev, [uiPaneId]: stats }));
-    });
+    controllerRef.current = new TerminalController(
+      (uiPaneId, stats) => {
+        setStatsMap((prev) => ({ ...prev, [uiPaneId]: stats }));
+      },
+      (uiPaneId, host, path) => {
+        osc7CallbackRef.current(uiPaneId, host, path);
+      }
+    );
   }
   const controller = controllerRef.current;
 
@@ -179,6 +211,12 @@ export function App() {
   const activeStats = activePaneId ? statsMap[activePaneId] : undefined;
   const activeRenderer = activeStats?.rendererMode ?? controller.getRendererMode(activePaneId);
   const activeSsh = activeStats?.sshInfo;
+
+  // Apply Light/Dark theme to root & xterm
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeMode;
+    controller.setTheme(themeMode);
+  }, [controller, themeMode]);
 
   const reloadProfiles = useCallback(async () => {
     try {
@@ -208,9 +246,9 @@ export function App() {
   }, []);
 
   const loadSftpDir = useCallback(
-    async (backendPaneId: number, epoch: number, dir: string) => {
+    async (backendPaneId: number, epoch: number, dir: string, silentError = false) => {
       setSftpLoading(true);
-      setSftpError(null);
+      if (!silentError) setSftpError(null);
       try {
         const res = await invoke<{ canonical_dir: string; entries: RemoteEntry[] }>("sftp_list", {
           paneId: backendPaneId,
@@ -220,8 +258,10 @@ export function App() {
         setSftpPath(res.canonical_dir);
         setSftpPathInput(res.canonical_dir);
         setSftpEntries(res.entries);
+        return true;
       } catch (e) {
-        setSftpError(String(e));
+        if (!silentError) setSftpError(String(e));
+        return false;
       } finally {
         setSftpLoading(false);
       }
@@ -229,10 +269,25 @@ export function App() {
     []
   );
 
+  // M4: Safe OSC 7 directory auto-follow (never opens new connections or executes commands)
+  osc7CallbackRef.current = (uiPaneId: string, _oscHost: string, oscPath: string) => {
+    if (uiPaneId !== activePaneId) return;
+    if (!sftpFollow) {
+      setFollowStatus("Paused (manual)");
+      return;
+    }
+    if (!activeStats || activeStats.kind !== "ssh" || !activeSsh?.sftpReady) return;
+    if (oscPath === sftpPath) return;
+    void loadSftpDir(activeStats.backendPaneId, activeStats.epoch, oscPath, true).then((ok) => {
+      setFollowStatus(ok ? `OSC 7: ${oscPath}` : `OSC 7 ignored (unreadable)`);
+    });
+  };
+
   // Auto-sync SFTP sidebar when focusing a connected SSH pane
   useEffect(() => {
     if (activeStats?.kind === "ssh" && activeStats.backendPaneId > 0 && activeSsh?.sftpReady) {
       setSidebarMode("sftp");
+      setFollowStatus(sftpFollow ? "OSC 7 Ready" : "Paused (manual)");
       void loadSftpDir(
         activeStats.backendPaneId,
         activeStats.epoch,
@@ -246,7 +301,63 @@ export function App() {
     activeSsh?.sftpReady,
     activeSsh?.initialRemoteDir,
     loadSftpDir,
+    sftpFollow,
   ]);
+
+  // M4: Finder native drag-and-drop upload with explicit host:dir target banner
+  const uploadTargetRef = useRef<{
+    ready: boolean;
+    paneId: number;
+    epoch: number;
+    remoteDir: string;
+  }>({ ready: false, paneId: 0, epoch: 0, remoteDir: "/" });
+  uploadTargetRef.current = {
+    ready: Boolean(activeStats?.kind === "ssh" && activeSsh?.sftpReady && activeStats.backendPaneId > 0),
+    paneId: activeStats?.backendPaneId ?? 0,
+    epoch: activeStats?.epoch ?? 0,
+    remoteDir: sftpPath,
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          if (uploadTargetRef.current.ready) setDragHovering(true);
+        } else if (payload.type === "leave") {
+          setDragHovering(false);
+        } else if (payload.type === "drop") {
+          setDragHovering(false);
+          const target = uploadTargetRef.current;
+          if (!target.ready || payload.paths.length === 0) return;
+          setSftpError(null);
+          for (const localPath of payload.paths) {
+            try {
+              await invoke("sftp_upload", {
+                paneId: target.paneId,
+                epoch: target.epoch,
+                localPath,
+                remoteDir: target.remoteDir,
+              });
+            } catch (e) {
+              setSftpError(`Upload failed: ${String(e)}`);
+              break;
+            }
+          }
+          await loadSftpDir(target.paneId, target.epoch, target.remoteDir);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadSftpDir]);
 
   const createLocalTab = useCallback(() => {
     const tabId = nextId("tab");
@@ -264,7 +375,7 @@ export function App() {
     setActiveTabId(tabId);
   }, []);
 
-  const openSshTab = useCallback((profile: SshProfile, secret?: string) => {
+  const openSshTab = useCallback((profile: SshProfile, secret?: string, jumpSecret?: string) => {
     const tabId = nextId("tab");
     const paneId = nextId("pane");
     const spec: SshConnectSpec = {
@@ -274,6 +385,8 @@ export function App() {
       auth_method: profile.auth_method,
       key_path: profile.key_path ?? undefined,
       secret,
+      jump_profile_id: profile.jump_profile_id ?? undefined,
+      jump_secret: jumpSecret,
     };
     setTabs((prev) => [
       ...prev,
@@ -344,8 +457,24 @@ export function App() {
     setActiveTabId(fallbackTab.id);
   }, [activeTabId, controller, tabs]);
 
-  const menuRef = useRef({ createLocalTab, splitActiveTab, closeActivePane });
-  menuRef.current = { createLocalTab, splitActiveTab, closeActivePane };
+  const openFindBar = useCallback(() => {
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    if (activePaneId) {
+      controller.clearSearch(activePaneId);
+      controller.focusPane(activePaneId);
+    }
+  }, [activePaneId, controller]);
+
+  const menuRef = useRef({ createLocalTab, splitActiveTab, closeActivePane, openFindBar });
+  menuRef.current = { createLocalTab, splitActiveTab, closeActivePane, openFindBar };
 
   useEffect(() => {
     let cancelled = false;
@@ -364,6 +493,9 @@ export function App() {
         case "close-pane":
           menuRef.current.closeActivePane();
           break;
+        case "find-terminal":
+          menuRef.current.openFindBar();
+          break;
       }
     }).then((fn) => {
       if (cancelled) fn();
@@ -375,13 +507,23 @@ export function App() {
     };
   }, []);
 
+  // Global shortcuts (Cmd+\, Cmd+F, Cmd+1..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape" && findOpen) {
+        e.preventDefault();
+        closeFindBar();
+        return;
+      }
       if (!e.metaKey || e.ctrlKey || e.altKey) return;
+      const lower = e.key.toLowerCase();
       if (e.key === "\\") {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if (lower === "f") {
+        e.preventDefault();
+        openFindBar();
       } else if (e.key >= "1" && e.key <= "9") {
         const target = tabs[Number(e.key) - 1];
         if (target) {
@@ -392,7 +534,31 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tabs]);
+  }, [closeFindBar, findOpen, openFindBar, tabs]);
+
+  // M3: Multi-line paste safety confirmation for terminal targets
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT") &&
+        !target.classList.contains("xterm-helper-textarea")
+      ) {
+        return;
+      }
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (text.includes("\n") || text.includes("\r")) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingPasteText(text);
+      }
+    };
+    window.addEventListener("paste", onPaste, true);
+    return () => window.removeEventListener("paste", onPaste, true);
+  }, []);
 
   useEffect(() => {
     return () => controller.disposeAll();
@@ -403,22 +569,37 @@ export function App() {
     const profile: SshProfile = {
       id: `prof-${Date.now()}`,
       name: draftName.trim() || `${draftUser.trim()}@${draftHost.trim()}`,
-      group_name: "Default",
+      group_name: draftGroup.trim() || "Default",
       host: draftHost.trim(),
       port: Number(draftPort) || 22,
       username: draftUser.trim(),
       auth_method: draftAuth,
       key_path: draftAuth === "key_file" ? draftKeyPath.trim() || null : null,
       favorite: false,
+      jump_profile_id: draftJumpId || null,
     };
     await invoke("upsert_profile", { profile });
     setShowNewProfile(false);
     setDraftName("");
+    setDraftGroup("Default");
     setDraftHost("");
     setDraftPort("22");
     setDraftUser("");
     setDraftKeyPath("");
+    setDraftJumpId("");
     await reloadProfiles();
+  };
+
+  const handleImportSshConfig = async () => {
+    try {
+      const report = await invoke<SshConfigImportReport>("import_ssh_config", { path: null });
+      await reloadProfiles();
+      setImportNotice(
+        `Imported ${report.imported.length} host(s). Skipped ${report.skipped_directives.length} unsafe/unsupported directive(s).`
+      );
+    } catch (e) {
+      setImportNotice(`Import failed: ${String(e)}`);
+    }
   };
 
   const handlePickKeyFile = async () => {
@@ -468,15 +649,53 @@ export function App() {
     await invoke("answer_host_key", { challengeId: cid, answer });
   };
 
-  const filteredProfiles = profiles.filter((p) => {
+  const profileById = useMemo(() => {
+    const m = new Map<string, SshProfile>();
+    for (const p of profiles) m.set(p.id, p);
+    return m;
+  }, [profiles]);
+
+  const filteredProfiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.host.toLowerCase().includes(q) ||
-      p.username.toLowerCase().includes(q)
+    if (!q) return profiles;
+    return profiles.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.host.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q) ||
+        p.group_name.toLowerCase().includes(q)
     );
-  });
+  }, [profiles, searchQuery]);
+
+  const groupedProfiles = useMemo(() => {
+    const sections: { title: string; items: SshProfile[] }[] = [];
+    const favs = filteredProfiles.filter((p) => p.favorite);
+    if (favs.length > 0) sections.push({ title: "★ Favorites", items: favs });
+
+    const byGroup = new Map<string, SshProfile[]>();
+    for (const p of filteredProfiles) {
+      const g = p.group_name || "Default";
+      const list = byGroup.get(g) ?? [];
+      list.push(p);
+      byGroup.set(g, list);
+    }
+    for (const [title, items] of byGroup.entries()) {
+      sections.push({ title, items });
+    }
+    return sections;
+  }, [filteredProfiles]);
+
+  const triggerProfileConnect = (p: SshProfile) => {
+    const jumpProfile = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
+    const needsSecret = p.auth_method === "password" || jumpProfile?.auth_method === "password";
+    if (needsSecret) {
+      setConnectPromptProfile(p);
+      setConnectSecret("");
+      setConnectJumpSecret("");
+    } else {
+      openSshTab(p);
+    }
+  };
 
   const parentDir = (dir: string) => {
     if (dir === "/" || !dir) return "/";
@@ -484,6 +703,10 @@ export function App() {
     const idx = trimmed.lastIndexOf("/");
     return idx <= 0 ? "/" : trimmed.slice(0, idx);
   };
+
+  const promptJumpProfile = connectPromptProfile?.jump_profile_id
+    ? profileById.get(connectPromptProfile.jump_profile_id)
+    : undefined;
 
   return (
     <div className="app-shell">
@@ -507,6 +730,9 @@ export function App() {
           </button>
         </div>
         <div className="tb-actions">
+          <button className="tb-btn" onClick={openFindBar} title="Find in Terminal (⌘F)">
+            Find
+          </button>
           <button className="tb-btn" onClick={() => splitActiveTab("horizontal")} title="Split Horizontal (⌘D)">
             ◫
           </button>
@@ -528,6 +754,13 @@ export function App() {
             }}
           >
             Opt=Meta: {optionAsMeta ? "ON" : "OFF"}
+          </button>
+          <button
+            className="tb-btn"
+            onClick={() => setThemeMode((m) => (m === "dark" ? "light" : "dark"))}
+            title="Toggle Light / Dark Theme"
+          >
+            {themeMode === "dark" ? "☾ Dark" : "☀ Light"}
           </button>
         </div>
       </header>
@@ -562,16 +795,40 @@ export function App() {
                   <button className="tb-btn" onClick={() => setShowNewProfile((v) => !v)}>
                     + SSH
                   </button>
+                  <button
+                    className="tb-btn"
+                    title="Safe allowlist import from ~/.ssh/config"
+                    onClick={() => void handleImportSshConfig()}
+                  >
+                    Import
+                  </button>
                 </div>
+
+                {importNotice && (
+                  <div className="info-banner">
+                    <span>{importNotice}</span>
+                    <button className="icon-btn" onClick={() => setImportNotice(null)}>
+                      ×
+                    </button>
+                  </div>
+                )}
 
                 {showNewProfile && (
                   <div className="profile-form">
-                    <input
-                      className="input-sm"
-                      placeholder="Display Name"
-                      value={draftName}
-                      onChange={(e) => setDraftName(e.target.value)}
-                    />
+                    <div className="form-row">
+                      <input
+                        className="input-sm"
+                        placeholder="Display Name"
+                        value={draftName}
+                        onChange={(e) => setDraftName(e.target.value)}
+                      />
+                      <input
+                        className="input-sm"
+                        placeholder="Group"
+                        value={draftGroup}
+                        onChange={(e) => setDraftGroup(e.target.value)}
+                      />
+                    </div>
                     <div className="form-row">
                       <input
                         className="input-sm"
@@ -614,6 +871,18 @@ export function App() {
                         </button>
                       </div>
                     )}
+                    <select
+                      className="input-sm"
+                      value={draftJumpId}
+                      onChange={(e) => setDraftJumpId(e.target.value)}
+                    >
+                      <option value="">Direct (No ProxyJump)</option>
+                      {profiles.map((jp) => (
+                        <option key={jp.id} value={jp.id}>
+                          Via Jump: {jp.name} ({jp.host})
+                        </option>
+                      ))}
+                    </select>
                     <div className="form-row">
                       <button className="tb-btn btn-primary" onClick={handleSaveProfile}>
                         Save
@@ -626,39 +895,72 @@ export function App() {
                 )}
 
                 <div className="list-scroll">
-                  {filteredProfiles.length === 0 ? (
-                    <div className="empty-hint">No SSH profiles yet. Click "+ SSH" to add one.</div>
+                  {groupedProfiles.length === 0 ? (
+                    <div className="empty-hint">
+                      No SSH profiles yet. Click "+ SSH" or "Import" (~/.ssh/config).
+                    </div>
                   ) : (
-                    filteredProfiles.map((p) => (
-                      <div key={p.id} className="session-row">
-                        <button
-                          className="session-main"
-                          onClick={() => {
-                            if (p.auth_method === "password") {
-                              setConnectPromptProfile(p);
-                              setConnectSecret("");
-                            } else {
-                              openSshTab(p);
+                    groupedProfiles.map((section) => {
+                      const collapsed = Boolean(collapsedGroups[section.title]);
+                      return (
+                        <div key={section.title}>
+                          <button
+                            className="group-header"
+                            onClick={() =>
+                              setCollapsedGroups((prev) => ({
+                                ...prev,
+                                [section.title]: !prev[section.title],
+                              }))
                             }
-                          }}
-                        >
-                          <div className="session-name">{p.name}</div>
-                          <div className="session-sub">
-                            {p.username}@{p.host}:{p.port}
-                          </div>
-                        </button>
-                        <button
-                          className="icon-btn"
-                          title="Delete Profile"
-                          onClick={async () => {
-                            await invoke("delete_profile", { id: p.id });
-                            await reloadProfiles();
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))
+                          >
+                            <span>
+                              {collapsed ? "▸" : "▾"} {section.title}
+                            </span>
+                            <span>{section.items.length}</span>
+                          </button>
+                          {!collapsed &&
+                            section.items.map((p) => {
+                              const jp = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
+                              return (
+                                <div key={`${section.title}-${p.id}`} className="session-row">
+                                  <button
+                                    className={`icon-btn ${p.favorite ? "fav-on" : ""}`}
+                                    title="Toggle Favorite"
+                                    onClick={async () => {
+                                      await invoke("toggle_favorite", { id: p.id });
+                                      await reloadProfiles();
+                                    }}
+                                  >
+                                    {p.favorite ? "★" : "☆"}
+                                  </button>
+                                  <button
+                                    className="session-main"
+                                    onClick={() => triggerProfileConnect(p)}
+                                  >
+                                    <div className="session-name">
+                                      <span>{p.name}</span>
+                                      {jp && <span className="jump-badge">via {jp.name}</span>}
+                                    </div>
+                                    <div className="session-sub">
+                                      {p.username}@{p.host}:{p.port}
+                                    </div>
+                                  </button>
+                                  <button
+                                    className="icon-btn"
+                                    title="Delete Profile"
+                                    onClick={async () => {
+                                      await invoke("delete_profile", { id: p.id });
+                                      await reloadProfiles();
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -673,6 +975,23 @@ export function App() {
                       <div className="sftp-meta">
                         Epoch #{activeStats.epoch} · {activeSsh.sftpStatusNote}
                       </div>
+                      {activeSsh.sftpReady && (
+                        <div className="sftp-follow-row">
+                          <button
+                            className={`tb-btn ${sftpFollow ? "btn-active" : ""}`}
+                            onClick={() => {
+                              const next = !sftpFollow;
+                              setSftpFollow(next);
+                              setFollowStatus(next ? "OSC 7 Ready" : "Paused (manual)");
+                            }}
+                          >
+                            Follow: {sftpFollow ? "ON" : "OFF"}
+                          </button>
+                          <span className="follow-status" title={followStatus}>
+                            {followStatus}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     {activeSsh.sftpReady && (
@@ -720,6 +1039,7 @@ export function App() {
                           <button className="tb-btn btn-primary" onClick={handleUploadFile}>
                             Upload File
                           </button>
+                          <span className="follow-status">or drag from Finder</span>
                           {transfer && (
                             <button
                               className="tb-btn"
@@ -793,6 +1113,56 @@ export function App() {
         )}
 
         <main className="terminal-stage">
+          {findOpen && (
+            <div className="find-bar">
+              <input
+                ref={findInputRef}
+                className="input-sm"
+                placeholder="Find in terminal..."
+                value={findQuery}
+                onChange={(e) => {
+                  const q = e.target.value;
+                  setFindQuery(q);
+                  if (activePaneId && q) controller.findNext(activePaneId, q, findCaseSensitive);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && activePaneId && findQuery) {
+                    e.preventDefault();
+                    if (e.shiftKey) controller.findPrevious(activePaneId, findQuery, findCaseSensitive);
+                    else controller.findNext(activePaneId, findQuery, findCaseSensitive);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    closeFindBar();
+                  }
+                }}
+              />
+              <button
+                className={`tb-btn ${findCaseSensitive ? "btn-active" : ""}`}
+                title="Case Sensitive"
+                onClick={() => setFindCaseSensitive((v) => !v)}
+              >
+                Aa
+              </button>
+              <button
+                className="tb-btn"
+                title="Previous (⇧Enter)"
+                onClick={() => activePaneId && controller.findPrevious(activePaneId, findQuery, findCaseSensitive)}
+              >
+                ↑
+              </button>
+              <button
+                className="tb-btn"
+                title="Next (Enter)"
+                onClick={() => activePaneId && controller.findNext(activePaneId, findQuery, findCaseSensitive)}
+              >
+                ↓
+              </button>
+              <button className="icon-btn" title="Close (Esc)" onClick={closeFindBar}>
+                ×
+              </button>
+            </div>
+          )}
+
           {tabs.map((tab) => {
             const isTabVisible = tab.id === activeTab?.id;
             return (
@@ -805,14 +1175,14 @@ export function App() {
                   <PaneSurface
                     key={pane.id}
                     pane={pane}
-                    isActive={isTabVisible && tab.activePaneId === pane.id}
+                    isActive={isTabVisible && pane.id === tab.activePaneId}
                     visible={isTabVisible}
                     controller={controller}
-                    onFocus={(pid) =>
+                    onFocus={(pid) => {
                       setTabs((prev) =>
                         prev.map((t) => (t.id === tab.id ? { ...t, activePaneId: pid } : t))
-                      )
-                    }
+                      );
+                    }}
                   />
                 ))}
               </div>
@@ -821,78 +1191,141 @@ export function App() {
         </main>
       </div>
 
-      {connectPromptProfile && (
+      {/* M4: Drag-and-drop explicit target overlay */}
+      {dragHovering && activeSsh && (
+        <div className="drop-overlay">
+          <div className="drop-card">
+            <strong>
+              Drop to upload → {activeSsh.username}@{activeSsh.host}:{sftpPath}
+            </strong>
+            <span>Files will be uploaded safely via the active SSH/SFTP transport.</span>
+          </div>
+        </div>
+      )}
+
+      {/* M3: Multi-line paste safety confirmation modal */}
+      {pendingPasteText !== null && (
         <div className="modal-backdrop">
           <div className="modal-card">
-            <h3>SSH Authentication</h3>
+            <h3>Confirm Multi-Line Paste</h3>
             <p>
-              Enter password for{" "}
-              <code>
-                {connectPromptProfile.username}@{connectPromptProfile.host}:{connectPromptProfile.port}
-              </code>
+              You are about to paste{" "}
+              <strong>{pendingPasteText.split(/\r\n|\r|\n/).length} lines</strong> into the active
+              terminal. Multi-line text may execute commands immediately.
             </p>
-            <input
-              className="input-sm"
-              type="password"
-              autoFocus
-              placeholder="Password"
-              value={connectSecret}
-              onChange={(e) => setConnectSecret(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  const p = connectPromptProfile;
-                  const s = connectSecret;
-                  setConnectPromptProfile(null);
-                  setConnectSecret("");
-                  openSshTab(p, s);
-                }
-              }}
-            />
+            <div className="fingerprint-box">
+              {pendingPasteText.split(/\r\n|\r|\n/).slice(0, 8).join("\n")}
+              {pendingPasteText.split(/\r\n|\r|\n/).length > 8 ? "\n..." : ""}
+            </div>
             <div className="modal-actions">
+              <button
+                className="tb-btn"
+                onClick={() => {
+                  setPendingPasteText(null);
+                  if (activePaneId) controller.focusPane(activePaneId);
+                }}
+              >
+                Cancel
+              </button>
               <button
                 className="tb-btn btn-primary"
                 onClick={() => {
-                  const p = connectPromptProfile;
-                  const s = connectSecret;
-                  setConnectPromptProfile(null);
-                  setConnectSecret("");
-                  openSshTab(p, s);
+                  const text = pendingPasteText;
+                  setPendingPasteText(null);
+                  if (activePaneId) controller.pasteText(activePaneId, text);
                 }}
               >
-                Connect
-              </button>
-              <button className="tb-btn" onClick={() => setConnectPromptProfile(null)}>
-                Cancel
+                Paste Anyway
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Password / Passphrase Prompt Modal (never saved to SQLite) */}
+      {connectPromptProfile && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>Connect to {connectPromptProfile.name}</h3>
+            <p>
+              {connectPromptProfile.username}@{connectPromptProfile.host}:{connectPromptProfile.port}
+              {promptJumpProfile ? ` (via ${promptJumpProfile.name})` : ""}
+            </p>
+            {promptJumpProfile?.auth_method === "password" && (
+              <input
+                type="password"
+                className="input-sm"
+                placeholder={`Jump host password (${promptJumpProfile.username}@${promptJumpProfile.host})`}
+                value={connectJumpSecret}
+                onChange={(e) => setConnectJumpSecret(e.target.value)}
+              />
+            )}
+            {connectPromptProfile.auth_method === "password" && (
+              <input
+                type="password"
+                autoFocus
+                className="input-sm"
+                placeholder="Target password (not stored in SQLite)"
+                value={connectSecret}
+                onChange={(e) => setConnectSecret(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    const p = connectPromptProfile;
+                    const sec = connectSecret;
+                    const jSec = connectJumpSecret;
+                    setConnectPromptProfile(null);
+                    setConnectSecret("");
+                    setConnectJumpSecret("");
+                    openSshTab(p, sec, jSec || undefined);
+                  }
+                }}
+              />
+            )}
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setConnectPromptProfile(null)}>
+                Cancel
+              </button>
+              <button
+                className="tb-btn btn-primary"
+                onClick={() => {
+                  const p = connectPromptProfile;
+                  const sec = connectSecret;
+                  const jSec = connectJumpSecret;
+                  setConnectPromptProfile(null);
+                  setConnectSecret("");
+                  setConnectJumpSecret("");
+                  openSshTab(p, sec || undefined, jSec || undefined);
+                }}
+              >
+                Connect
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Host Key Verification Modal (B01) */}
       {hostKeyPrompt && (
         <div className="modal-backdrop">
           <div className="modal-card">
-            <h3>Verify Host Fingerprint</h3>
+            <h3>Verify SSH Host Key</h3>
             <p>
-              First time connecting to{" "}
-              <code>
-                {hostKeyPrompt.host}:{hostKeyPrompt.port}
-              </code>{" "}
-              ({hostKeyPrompt.algorithm}):
+              The authenticity of host <strong>{hostKeyPrompt.host}:{hostKeyPrompt.port}</strong> cannot be
+              established ({hostKeyPrompt.algorithm}).
             </p>
             <div className="fingerprint-box">{hostKeyPrompt.fingerprint}</div>
             <div className="modal-actions">
+              <button className="tb-btn btn-danger" onClick={() => void handleAnswerHostKey("reject")}>
+                Reject
+              </button>
+              <button className="tb-btn" onClick={() => void handleAnswerHostKey("accept_once")}>
+                Trust Once
+              </button>
               <button
                 className="tb-btn btn-primary"
                 onClick={() => void handleAnswerHostKey("accept_and_save")}
               >
                 Trust &amp; Save
-              </button>
-              <button className="tb-btn" onClick={() => void handleAnswerHostKey("accept_once")}>
-                Trust Once
-              </button>
-              <button className="tb-btn btn-danger" onClick={() => void handleAnswerHostKey("reject")}>
-                Reject
               </button>
             </div>
           </div>
