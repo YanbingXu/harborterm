@@ -535,3 +535,101 @@ async fn b13_sftp_disabled_degrades_gracefully_while_shell_stays_usable() {
 
     mgr.close_pane(Some("main"), conn.pane_id).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m5_remote_edit_explicit_save_and_conflict_guard() {
+    let sshd = IsolatedSshd::start(true, false);
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let mgr = Arc::new(SshManager::new(state_dir.path().join("known_hosts")));
+
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let sink_noop: FrameSink = Arc::new(|_| Ok(()));
+    let conn = mgr
+        .connect_pane(
+            "main",
+            "127.0.0.1".into(),
+            sshd.port,
+            sshd.user.clone(),
+            Auth::KeyFile {
+                path: sshd.user_key.clone(),
+                passphrase: None,
+            },
+            None,
+            24,
+            80,
+            auto_answer_sink(mgr.clone(), HostKeyAnswer::AcceptOnce, prompts),
+            None,
+            sink_noop,
+        )
+        .await
+        .expect("connect for M5 edit test");
+
+    let remote_dir = sshd.dir.path().join("m5_edit_dir");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote_file = remote_dir.join("config.toml");
+    std::fs::write(&remote_file, b"version = 1\n").unwrap();
+
+    let (_c, entries) = mgr
+        .sftp_list(
+            "main",
+            conn.pane_id,
+            conn.epoch,
+            &remote_dir.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+    let entry = entries
+        .iter()
+        .find(|e| e.display_name == "config.toml")
+        .expect("config.toml listed");
+
+    let edit_root = state_dir.path().join("remote-edit");
+    let handle = mgr
+        .sftp_open_for_edit("main", conn.pane_id, conn.epoch, entry.entry_id, &edit_root)
+        .await
+        .expect("sftp_open_for_edit");
+
+    let local_copy = PathBuf::from(&handle.local_path);
+    assert_eq!(std::fs::read(&local_copy).unwrap(), b"version = 1\n");
+
+    // 1. Clean edit -> explicit save back succeeds
+    std::fs::write(&local_copy, b"version = 2\n").unwrap();
+    let saved = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
+        .await
+        .expect("clean save back");
+    assert!(saved.modified_changed);
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"version = 2\n");
+
+    // 2. Concurrent remote modification -> MUST block with REMOTE_MODIFIED_CONFLICT
+    std::fs::write(&remote_file, b"version = 99-from-teammate\n").unwrap();
+    std::fs::write(&local_copy, b"version = 3-local\n").unwrap();
+    let conflict_err = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, false)
+        .await
+        .unwrap_err();
+    assert!(
+        conflict_err.contains("REMOTE_MODIFIED_CONFLICT"),
+        "expected conflict error, got: {conflict_err}"
+    );
+    // Remote file must remain untouched by the blocked save
+    assert_eq!(
+        std::fs::read(&remote_file).unwrap(),
+        b"version = 99-from-teammate\n"
+    );
+
+    // 3. Explicit force overwrite succeeds after user confirmation
+    let forced = mgr
+        .sftp_save_edited("main", conn.pane_id, conn.epoch, handle.edit_id, true)
+        .await
+        .expect("explicit force overwrite");
+    assert!(forced.modified_changed);
+    assert_eq!(std::fs::read(&remote_file).unwrap(), b"version = 3-local\n");
+
+    // 4. Discard cleans up local staged copy
+    mgr.sftp_discard_edit("main", conn.pane_id, conn.epoch, handle.edit_id)
+        .expect("discard edit");
+    assert!(!local_copy.exists());
+
+    mgr.close_pane(Some("main"), conn.pane_id).await;
+}

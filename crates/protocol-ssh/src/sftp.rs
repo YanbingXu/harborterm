@@ -473,21 +473,33 @@ impl SftpClient {
     }
 
     /// Replaces an existing file with `data`, keeping its permissions.
-    /// Refuses with [`SshError::Modified`] if the file no longer matches
-    /// `expected` (size and modification time).
+    /// When `expected` is `Some`, refuses with [`SshError::Modified`] if the
+    /// remote file no longer matches `expected` (size and modification time).
     ///
     /// The new content is written to a temporary file first; the original
     /// is moved aside and only deleted after the new file is in place, and
-    /// restored if that fails.
+    /// restored if that fails. Transport errors during commit return
+    /// [`SshError::CommitOutcomeUnknown`] so callers never assume success.
     pub async fn replace_file(
         &self,
         remote: &str,
         data: &[u8],
         expected: &RemoteStat,
     ) -> Result<RemoteStat, SshError> {
+        self.replace_file_checked(remote, data, Some(expected)).await
+    }
+
+    pub async fn replace_file_checked(
+        &self,
+        remote: &str,
+        data: &[u8],
+        expected: Option<&RemoteStat>,
+    ) -> Result<RemoteStat, SshError> {
         let current = self.stat(remote).await?;
-        if current.size != expected.size || current.modified != expected.modified {
-            return Err(SshError::Modified(remote.to_owned()));
+        if let Some(exp) = expected {
+            if current.size != exp.size || current.modified != exp.modified {
+                return Err(SshError::Modified(remote.to_owned()));
+            }
         }
         let (tmp, mut dst) = self.create_temp(remote, current.permissions).await?;
         let written = async {
@@ -500,8 +512,6 @@ impl SftpClient {
             let _ = self.inner.remove_file(&tmp).await;
             return Err(e.into());
         }
-        // Editing another user's file (as root) must not make it root's.
-        // Before the mode: a change of owner can clear mode bits.
         if let (Ok(old), Ok(new)) = (
             self.inner.metadata(remote).await,
             self.inner.metadata(&tmp).await,
@@ -525,10 +535,24 @@ impl SftpClient {
         }
         let backup = format!("{tmp}-old");
         if let Err(e) = self.inner.rename(remote, &backup).await {
+            if !matches!(e, SftpError::Status(_)) {
+                return Err(SshError::CommitOutcomeUnknown {
+                    target: remote.to_owned(),
+                    staged_temp: tmp,
+                    reason: e.to_string(),
+                });
+            }
             let _ = self.inner.remove_file(&tmp).await;
             return Err(e.into());
         }
         if let Err(e) = self.inner.rename(&tmp, remote).await {
+            if !matches!(e, SftpError::Status(_)) {
+                return Err(SshError::CommitOutcomeUnknown {
+                    target: remote.to_owned(),
+                    staged_temp: tmp,
+                    reason: e.to_string(),
+                });
+            }
             let _ = self.inner.rename(&backup, remote).await;
             let _ = self.inner.remove_file(&tmp).await;
             return Err(e.into());

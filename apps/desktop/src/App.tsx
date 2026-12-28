@@ -91,6 +91,22 @@ interface TransferProgressEvent {
   done: boolean;
 }
 
+interface RemoteEditHandle {
+  edit_id: number;
+  pane_id: number;
+  epoch: number;
+  display_name: string;
+  remote_path: string;
+  local_path: string;
+  initial_sha256: string;
+}
+
+interface SaveEditResult {
+  bytes_written: number;
+  new_sha256: string;
+  modified_changed: boolean;
+}
+
 let seq = 1;
 function nextId(prefix: string): string {
   seq += 1;
@@ -336,13 +352,19 @@ export function App() {
   const [kbdChallenge, setKbdChallenge] = useState<KbdChallenge | null>(null);
   const [kbdAnswers, setKbdAnswers] = useState<string[]>([]);
 
-  // SFTP inline modal (mkdir / rename / delete confirmation)
+  // SFTP inline modal (mkdir / rename / delete confirmation) & M5 Remote Edit sessions
   const [sftpAction, setSftpAction] = useState<
     | { kind: "mkdir"; value: string }
     | { kind: "rename"; entry: RemoteEntry; value: string }
     | { kind: "delete"; entry: RemoteEntry }
     | null
   >(null);
+  const [activeEdits, setActiveEdits] = useState<RemoteEditHandle[]>([]);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [editConflict, setEditConflict] = useState<{
+    handle: RemoteEditHandle;
+    message: string;
+  } | null>(null);
 
   // M3: Terminal Find bar & Multi-line Paste Guard
   const [findOpen, setFindOpen] = useState(false);
@@ -902,6 +924,60 @@ export function App() {
     await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans });
   };
 
+  const handleOpenForEdit = async (entry: RemoteEntry) => {
+    if (!activeStats || activeStats.kind !== "ssh") return;
+    setSftpError(null);
+    setEditNotice(null);
+    try {
+      const handle = await invoke<RemoteEditHandle>("sftp_open_for_edit", {
+        paneId: activeStats.backendPaneId,
+        epoch: activeStats.epoch,
+        entryId: entry.entry_id,
+      });
+      setActiveEdits((prev) => [...prev, handle]);
+      setEditNotice(`Opened ${handle.display_name} in local editor. Click "Save Back" when done.`);
+    } catch (e) {
+      setSftpError(String(e));
+    }
+  };
+
+  const handleSaveEdit = async (handle: RemoteEditHandle, forceOverwrite = false) => {
+    setSftpError(null);
+    setEditNotice(null);
+    try {
+      const res = await invoke<SaveEditResult>("sftp_save_edited", {
+        paneId: handle.pane_id,
+        epoch: handle.epoch,
+        editId: handle.edit_id,
+        forceOverwrite,
+      });
+      if (!res.modified_changed) {
+        setEditNotice(`No local changes detected in ${handle.display_name}.`);
+      } else {
+        setEditNotice(`Saved ${handle.display_name} (${formatBytes(res.bytes_written)}) safely.`);
+        if (activeStats && activeStats.backendPaneId === handle.pane_id) {
+          await loadSftpDir(activeStats.backendPaneId, activeStats.epoch, sftpPath);
+        }
+      }
+    } catch (e) {
+      const msg = String(e);
+      if (!forceOverwrite && msg.includes("REMOTE_MODIFIED_CONFLICT")) {
+        setEditConflict({ handle, message: msg });
+      } else {
+        setSftpError(msg);
+      }
+    }
+  };
+
+  const handleDiscardEdit = async (handle: RemoteEditHandle) => {
+    setActiveEdits((prev) => prev.filter((e) => e.edit_id !== handle.edit_id));
+    await invoke("sftp_discard_edit", {
+      paneId: handle.pane_id,
+      epoch: handle.epoch,
+      editId: handle.edit_id,
+    }).catch(() => {});
+  };
+
   const handleConfirmSftpAction = async () => {
     if (!sftpAction || !activeStats || activeStats.kind !== "ssh") return;
     const action = sftpAction;
@@ -1419,6 +1495,42 @@ export function App() {
                             {transfer.direction}: {transfer.file_name} ({formatBytes(transfer.bytes_transferred)})
                           </div>
                         )}
+                        {editNotice && (
+                          <div className="info-banner">
+                            <span>{editNotice}</span>
+                            <button className="icon-btn" onClick={() => setEditNotice(null)}>
+                              ×
+                            </button>
+                          </div>
+                        )}
+                        {activeEdits
+                          .filter(
+                            (ed) =>
+                              ed.pane_id === activeStats.backendPaneId &&
+                              ed.epoch === activeStats.epoch
+                          )
+                          .map((ed) => (
+                            <div key={ed.edit_id} className="info-banner">
+                              <span style={{ wordBreak: "break-all" }}>
+                                Editing: <strong>{ed.display_name}</strong>
+                              </span>
+                              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                                <button
+                                  className="tb-btn btn-primary"
+                                  onClick={() => void handleSaveEdit(ed, false)}
+                                >
+                                  Save Back
+                                </button>
+                                <button
+                                  className="icon-btn"
+                                  title="Discard local copy"
+                                  onClick={() => void handleDiscardEdit(ed)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+                          ))}
                         {sftpError && <div className="error-box">{sftpError}</div>}
 
                         <div className="list-scroll">
@@ -1449,13 +1561,22 @@ export function App() {
                                   </span>
                                 </button>
                                 {entry.kind !== "dir" && (
-                                  <button
-                                    className="icon-btn"
-                                    title="Download"
-                                    onClick={() => void handleDownloadEntry(entry)}
-                                  >
-                                    ⬇
-                                  </button>
+                                  <>
+                                    <button
+                                      className="icon-btn"
+                                      title="Edit in Local Editor (M5)"
+                                      onClick={() => void handleOpenForEdit(entry)}
+                                    >
+                                      📝
+                                    </button>
+                                    <button
+                                      className="icon-btn"
+                                      title="Download"
+                                      onClick={() => void handleDownloadEntry(entry)}
+                                    >
+                                      ⬇
+                                    </button>
+                                  </>
                                 )}
                                 <button
                                   className="icon-btn"
@@ -1797,6 +1918,35 @@ export function App() {
                 onClick={() => void handleConfirmSftpAction()}
               >
                 {sftpAction.kind === "delete" ? "Delete" : "Confirm"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* M5: Remote Edit Version Conflict Guard Modal */}
+      {editConflict && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>Remote File Conflict Detected</h3>
+            <p>{editConflict.message}</p>
+            <p>
+              To protect against silent data loss, HarborTerm blocked the save. Your local edited
+              copy is preserved.
+            </p>
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setEditConflict(null)}>
+                Cancel (Keep Local Copy)
+              </button>
+              <button
+                className="tb-btn btn-danger"
+                onClick={() => {
+                  const h = editConflict.handle;
+                  setEditConflict(null);
+                  void handleSaveEdit(h, true);
+                }}
+              >
+                Overwrite Remote Anyway
               </button>
             </div>
           </div>
