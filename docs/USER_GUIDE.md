@@ -22,6 +22,8 @@
 | `⌘F` | 打开终端内搜索栏（`Aa` 大小写、`Enter`/`⇧Enter` 跳转、`Esc` 关闭） |
 | `⌘\` | 展开 / 收起左侧边栏（Sessions / SFTP） |
 | `⌘1` ~ `⌘9` | 切换第 1 ~ 9 个标签页 |
+| `⌘,` | 打开终端外观与偏好设置（字体/字号/配色/光标/跟随系统） |
+| `⌘+` / `⌘-` / `⌘0` | 放大 / 缩小 / 重置终端字号（所有分屏实时生效并同步 PTY 行列） |
 | `⌘C` / `⌘V` | 复制 / 粘贴（包含换行符的多行粘贴会自动弹出预览确认框） |
 
 ## 3. 会话管理与认证
@@ -48,8 +50,9 @@
   - 顶部 `+ Folder` 新建远程目录，`Reconnect` 一键重连。
 - **远程文件原地编辑（M5）**：当前按 [ADR-003](./decisions/ADR-003-sftp-commit-policy.md) 保持关闭，请使用 `⬇` 安全下载到本地查看或编辑。
 
-## 5. 标题栏快捷开关
+## 5. 标题栏开关与偏好设置（`⌘,`）
 
 - `WebGL: ON/OFF`：切换终端 WebGL 渲染（上下文丢失自动降级默认渲染器）。
-- `Opt=Meta: ON/OFF`：将 macOS `Option` 键映射为终端 `Meta/Alt`。
-- `☾ Dark / ☀ Light`：切换应用与终端明暗配色。
+- `Opt=Meta: ON/OFF`：将 macOS `Option` 键映射为终端 `Meta/Alt`（自动持久化）。
+- `◐ System / ☾ Dark / ☀ Light`：循环切换跟随 macOS 系统外观 / 暗色 / 亮色。
+- `⚙`（或按 `⌘,` / 菜单 `HarborTerm → Settings...`）：自定义终端配色方案（Harbor Dark、GitHub Light、Tokyo Night、One Dark、Solarized Dark/Light）、字体家族、字号（10–24px）、行高、光标样式与闪烁、以及多行粘贴保护开关，所有设置自动持久化保存。

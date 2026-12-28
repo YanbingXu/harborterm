@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { ITheme, Terminal } from "@xterm/xterm";
+import type { CursorStyle } from "./settings";
 
 const FRAME_HEADER_LEN = 36;
 const STATS_THROTTLE_MS = 100;
@@ -15,18 +16,21 @@ export type PaneKind = "local" | "ssh";
 export type AuthMethodKind = "password" | "key_file" | "agent";
 export type ThemeMode = "dark" | "light";
 
+export interface TerminalAppearanceOptions {
+  theme: ITheme;
+  fontFamily: string;
+  fontSize: number;
+  lineHeight: number;
+  cursorStyle: CursorStyle;
+  cursorBlink: boolean;
+  optionAsMeta: boolean;
+}
+
 const DARK_THEME: ITheme = {
   background: "#16181d",
   foreground: "#e6edf3",
   cursor: "#58a6ff",
   selectionBackground: "rgba(88, 166, 255, 0.35)",
-};
-
-const LIGHT_THEME: ITheme = {
-  background: "#ffffff",
-  foreground: "#1f2328",
-  cursor: "#0969da",
-  selectionBackground: "rgba(9, 105, 218, 0.22)",
 };
 
 /**
@@ -134,8 +138,15 @@ export function parseOsc7Uri(raw: string): { host: string; path: string } | null
 
 export class TerminalController {
   private panes = new Map<string, ManagedPane>();
-  private optionAsMeta = false;
-  private themeMode: ThemeMode = "dark";
+  private appearance: TerminalAppearanceOptions = {
+    theme: DARK_THEME,
+    fontFamily: '"SF Mono", "JetBrains Mono", Menlo, "PingFang SC", monospace',
+    fontSize: 13,
+    lineHeight: 1.35,
+    cursorStyle: "block",
+    cursorBlink: true,
+    optionAsMeta: false,
+  };
   private onStatsChange?: (uiPaneId: string, stats: PaneStats) => void;
   private onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void;
 
@@ -147,18 +158,31 @@ export class TerminalController {
     this.onOsc7Cwd = onOsc7Cwd;
   }
 
-  setOptionAsMeta(enabled: boolean): void {
-    this.optionAsMeta = enabled;
+  applyAppearance(opts: TerminalAppearanceOptions): void {
+    const layoutChanged =
+      opts.fontFamily !== this.appearance.fontFamily ||
+      opts.fontSize !== this.appearance.fontSize ||
+      opts.lineHeight !== this.appearance.lineHeight;
+    this.appearance = { ...opts };
     for (const pane of this.panes.values()) {
-      pane.term.options.macOptionIsMeta = enabled;
+      if (pane.disposed) continue;
+      pane.term.options.theme = opts.theme;
+      pane.term.options.fontFamily = opts.fontFamily;
+      pane.term.options.fontSize = opts.fontSize;
+      pane.term.options.lineHeight = opts.lineHeight;
+      pane.term.options.cursorStyle = opts.cursorStyle;
+      pane.term.options.cursorBlink = opts.cursorBlink;
+      pane.term.options.macOptionIsMeta = opts.optionAsMeta;
+      if (layoutChanged) {
+        this.fitAndSync(pane);
+      }
     }
   }
 
-  setTheme(mode: ThemeMode): void {
-    this.themeMode = mode;
-    const theme = mode === "light" ? LIGHT_THEME : DARK_THEME;
+  setOptionAsMeta(enabled: boolean): void {
+    this.appearance.optionAsMeta = enabled;
     for (const pane of this.panes.values()) {
-      pane.term.options.theme = theme;
+      pane.term.options.macOptionIsMeta = enabled;
     }
   }
 
@@ -216,14 +240,15 @@ export class TerminalController {
     }
 
     const term = new Terminal({
-      fontFamily: '"SF Mono", "JetBrains Mono", Menlo, "PingFang SC", monospace',
-      fontSize: 13,
-      lineHeight: 1.35,
+      fontFamily: this.appearance.fontFamily,
+      fontSize: this.appearance.fontSize,
+      lineHeight: this.appearance.lineHeight,
       scrollback: 10000,
-      cursorBlink: true,
-      macOptionIsMeta: this.optionAsMeta,
+      cursorStyle: this.appearance.cursorStyle,
+      cursorBlink: this.appearance.cursorBlink,
+      macOptionIsMeta: this.appearance.optionAsMeta,
       allowProposedApi: false,
-      theme: this.themeMode === "light" ? LIGHT_THEME : DARK_THEME,
+      theme: this.appearance.theme,
     });
 
     const fitAddon = new FitAddon();
@@ -251,7 +276,11 @@ export class TerminalController {
           return false;
         }
         if (lower === "v") return false;
-        if (["f", "t", "d", "w", "k", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(lower)) {
+        if (
+          ["f", "t", "d", "w", "k", ",", "=", "+", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(
+            lower
+          )
+        ) {
           return false;
         }
       }

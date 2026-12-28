@@ -743,12 +743,17 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
     let close_pane_item =
         MenuItem::with_id(app, "close-pane", "Close Pane", true, Some("CmdOrCtrl+W"))?;
 
+    let settings_item =
+        MenuItem::with_id(app, "open-settings", "Settings...", true, Some("CmdOrCtrl+,"))?;
+
     let app_menu = Submenu::with_items(
         app,
         "HarborTerm",
         true,
         &[
             &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &settings_item,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::hide(app, None)?,
             &PredefinedMenuItem::hide_others(app, None)?,
@@ -786,7 +791,18 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
         ],
     )?;
 
-    Menu::with_items(app, &[&app_menu, &shell_menu, &edit_menu])
+    let zoom_in = MenuItem::with_id(app, "zoom-in", "Zoom In", true, Some("CmdOrCtrl+="))?;
+    let zoom_out = MenuItem::with_id(app, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
+    let zoom_reset = MenuItem::with_id(app, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?;
+
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[&zoom_in, &zoom_out, &zoom_reset],
+    )?;
+
+    Menu::with_items(app, &[&app_menu, &shell_menu, &edit_menu, &view_menu])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

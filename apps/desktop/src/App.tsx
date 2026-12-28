@@ -7,8 +7,19 @@ import {
   PaneStats,
   SshConnectSpec,
   TerminalController,
-  ThemeMode,
 } from "./terminalController";
+import {
+  AppearanceMode,
+  CursorStyle,
+  DEFAULT_SETTINGS,
+  FONT_PRESETS,
+  loadSettings,
+  resolveEffectiveTheme,
+  saveSettings,
+  TerminalSettings,
+  THEME_PRESETS,
+  ThemePresetId,
+} from "./settings";
 import {
   countPanes,
   findFirstPaneId,
@@ -357,8 +368,13 @@ function SplitTreeView({
 export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>("sessions");
-  const [optionAsMeta, setOptionAsMeta] = useState(false);
-  const [themeMode, setThemeMode] = useState<ThemeMode>("dark");
+  const [settings, setSettings] = useState<TerminalSettings>(() => loadSettings());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : true
+  );
   const [statsMap, setStatsMap] = useState<Record<string, PaneStats>>({});
 
   // SQLite Profiles (M2)
@@ -457,11 +473,40 @@ export function App() {
     []
   );
 
-  // Apply Light/Dark theme to root & xterm
+  // Track macOS system Light/Dark changes in real time
   useEffect(() => {
-    document.documentElement.dataset.theme = themeMode;
-    controller.setTheme(themeMode);
-  }, [controller, themeMode]);
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (ev: MediaQueryListEvent) => setSystemPrefersDark(ev.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Persist settings and apply effective theme/font/cursor options to DOM & all xterm panes
+  useEffect(() => {
+    saveSettings(settings);
+    const resolved = resolveEffectiveTheme(settings, systemPrefersDark);
+    document.documentElement.dataset.theme = resolved.uiMode;
+    controller.applyAppearance({
+      theme: resolved.xterm,
+      fontFamily: settings.fontFamily,
+      fontSize: settings.fontSize,
+      lineHeight: settings.lineHeight,
+      cursorStyle: settings.cursorStyle,
+      cursorBlink: settings.cursorBlink,
+      optionAsMeta: settings.optionAsMeta,
+    });
+  }, [controller, settings, systemPrefersDark]);
+
+  const adjustFontSize = useCallback((delta: number | "reset") => {
+    setSettings((prev) => ({
+      ...prev,
+      fontSize:
+        delta === "reset"
+          ? DEFAULT_SETTINGS.fontSize
+          : Math.max(10, Math.min(24, prev.fontSize + delta)),
+    }));
+  }, []);
 
   const reloadProfiles = useCallback(async () => {
     try {
@@ -816,8 +861,22 @@ export function App() {
     }
   }, [activePaneId, controller]);
 
-  const menuRef = useRef({ createLocalTab, splitActiveTab, closeActivePane, openFindBar });
-  menuRef.current = { createLocalTab, splitActiveTab, closeActivePane, openFindBar };
+  const menuRef = useRef({
+    createLocalTab,
+    splitActiveTab,
+    closeActivePane,
+    openFindBar,
+    adjustFontSize,
+    openSettings: () => setSettingsOpen(true),
+  });
+  menuRef.current = {
+    createLocalTab,
+    splitActiveTab,
+    closeActivePane,
+    openFindBar,
+    adjustFontSize,
+    openSettings: () => setSettingsOpen(true),
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -839,6 +898,18 @@ export function App() {
         case "find-terminal":
           menuRef.current.openFindBar();
           break;
+        case "open-settings":
+          menuRef.current.openSettings();
+          break;
+        case "zoom-in":
+          menuRef.current.adjustFontSize(1);
+          break;
+        case "zoom-out":
+          menuRef.current.adjustFontSize(-1);
+          break;
+        case "zoom-reset":
+          menuRef.current.adjustFontSize("reset");
+          break;
       }
     }).then((fn) => {
       if (cancelled) fn();
@@ -853,10 +924,17 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape" && findOpen) {
-        e.preventDefault();
-        closeFindBar();
-        return;
+      if (e.key === "Escape") {
+        if (settingsOpen) {
+          e.preventDefault();
+          setSettingsOpen(false);
+          return;
+        }
+        if (findOpen) {
+          e.preventDefault();
+          closeFindBar();
+          return;
+        }
       }
       if (!e.metaKey || e.ctrlKey || e.altKey) return;
       const lower = e.key.toLowerCase();
@@ -866,6 +944,18 @@ export function App() {
       } else if (lower === "f") {
         e.preventDefault();
         openFindBar();
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        adjustFontSize(1);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        adjustFontSize(-1);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        adjustFontSize("reset");
       } else if (e.key >= "1" && e.key <= "9") {
         const target = tabs[Number(e.key) - 1];
         if (target) {
@@ -876,10 +966,11 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeFindBar, findOpen, openFindBar, tabs]);
+  }, [adjustFontSize, closeFindBar, findOpen, openFindBar, settingsOpen, tabs]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (!settings.multilinePasteGuard) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -899,7 +990,7 @@ export function App() {
     };
     window.addEventListener("paste", onPaste, true);
     return () => window.removeEventListener("paste", onPaste, true);
-  }, []);
+  }, [settings.multilinePasteGuard]);
 
   useEffect(() => {
     return () => controller.disposeAll();
@@ -1210,20 +1301,35 @@ export function App() {
           </button>
           <button
             className="tb-btn"
-            onClick={() => {
-              const next = !optionAsMeta;
-              setOptionAsMeta(next);
-              controller.setOptionAsMeta(next);
-            }}
+            onClick={() =>
+              setSettings((prev) => ({ ...prev, optionAsMeta: !prev.optionAsMeta }))
+            }
           >
-            Opt=Meta: {optionAsMeta ? "ON" : "OFF"}
+            Opt=Meta: {settings.optionAsMeta ? "ON" : "OFF"}
           </button>
           <button
             className="tb-btn"
-            onClick={() => setThemeMode((m) => (m === "dark" ? "light" : "dark"))}
-            title="Toggle Light / Dark Theme"
+            onClick={() =>
+              setSettings((prev) => {
+                const order: AppearanceMode[] = ["system", "dark", "light"];
+                const next = order[(order.indexOf(prev.appearance) + 1) % order.length];
+                return { ...prev, appearance: next, themePreset: "auto" };
+              })
+            }
+            title="Cycle Appearance: System / Dark / Light"
           >
-            {themeMode === "dark" ? "☾ Dark" : "☀ Light"}
+            {settings.appearance === "system"
+              ? "◐ System"
+              : settings.appearance === "dark"
+              ? "☾ Dark"
+              : "☀ Light"}
+          </button>
+          <button
+            className="tb-btn"
+            onClick={() => setSettingsOpen(true)}
+            title="Settings (⌘,)"
+          >
+            ⚙
           </button>
         </div>
       </header>
@@ -1998,6 +2104,169 @@ export function App() {
                 onClick={() => void handleConfirmSftpAction()}
               >
                 {sftpAction.kind === "delete" ? "Delete" : "Confirm"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* M3: Appearance, Font & Terminal Settings Modal (⌘,) */}
+      {settingsOpen && (
+        <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <h3>Terminal &amp; Appearance Settings</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span>Appearance</span>
+                <select
+                  className="input-sm"
+                  value={settings.appearance}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      appearance: e.target.value as AppearanceMode,
+                    }))
+                  }
+                >
+                  <option value="system">Follow macOS System</option>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                </select>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span>Terminal Color Scheme</span>
+                <select
+                  className="input-sm"
+                  value={settings.themePreset}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      themePreset: e.target.value as ThemePresetId,
+                    }))
+                  }
+                >
+                  <option value="auto">Auto (Match Appearance)</option>
+                  {Object.entries(THEME_PRESETS).map(([id, preset]) => (
+                    <option key={id} value={id}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span>Font Family</span>
+                <select
+                  className="input-sm"
+                  value={settings.fontFamily}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, fontFamily: e.target.value }))
+                  }
+                >
+                  {FONT_PRESETS.map((fp) => (
+                    <option key={fp.label} value={fp.value}>
+                      {fp.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="form-row">
+                <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span>Font Size ({settings.fontSize}px)</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={24}
+                    step={1}
+                    value={settings.fontSize}
+                    onChange={(e) =>
+                      setSettings((prev) => ({ ...prev, fontSize: Number(e.target.value) }))
+                    }
+                  />
+                </label>
+                <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span>Line Height ({settings.lineHeight})</span>
+                  <input
+                    type="range"
+                    min={1.1}
+                    max={1.6}
+                    step={0.05}
+                    value={settings.lineHeight}
+                    onChange={(e) =>
+                      setSettings((prev) => ({ ...prev, lineHeight: Number(e.target.value) }))
+                    }
+                  />
+                </label>
+              </div>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span>Cursor Style</span>
+                <select
+                  className="input-sm"
+                  value={settings.cursorStyle}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      cursorStyle: e.target.value as CursorStyle,
+                    }))
+                  }
+                >
+                  <option value="block">Block</option>
+                  <option value="bar">Bar (I-Beam)</option>
+                  <option value="underline">Underline</option>
+                </select>
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.cursorBlink}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, cursorBlink: e.target.checked }))
+                  }
+                />
+                Cursor Blink
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.optionAsMeta}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, optionAsMeta: e.target.checked }))
+                  }
+                />
+                Use Option as Meta Key (Emacs / Vim / tmux)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.multilinePasteGuard}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      multilinePasteGuard: e.target.checked,
+                    }))
+                  }
+                />
+                Confirm before pasting multi-line text
+              </label>
+            </div>
+            <div className="modal-actions">
+              <button
+                className="tb-btn"
+                onClick={() => setSettings({ ...DEFAULT_SETTINGS })}
+              >
+                Reset Defaults
+              </button>
+              <button
+                className="tb-btn btn-primary"
+                onClick={() => setSettingsOpen(false)}
+              >
+                Done
               </button>
             </div>
           </div>
