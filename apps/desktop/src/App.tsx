@@ -422,7 +422,7 @@ export function App() {
   // P0-3: Per-(paneId, epoch) isolated SFTP state + latest request sequence per pane
   const [sftpByPane, setSftpByPane] = useState<Record<string, SftpPaneState>>({});
   const sftpSeqByPaneRef = useRef<Record<string, number>>({});
-  const [transfer, setTransfer] = useState<TransferProgressEvent | null>(null);
+  const [transfersByPane, setTransfersByPane] = useState<Record<number, TransferProgressEvent[]>>({});
   const [dragHovering, setDragHovering] = useState(false);
 
   const osc7CallbackRef = useRef<(uiPaneId: string, host: string, path: string) => void>(() => {});
@@ -531,7 +531,19 @@ export function App() {
       setKbdAnswers(ev.payload.prompts.map(() => ""));
     });
     const unlistenTx = listen<TransferProgressEvent>("harborterm://transfer-progress", (ev) => {
-      setTransfer(ev.payload.done ? null : ev.payload);
+      const item = ev.payload;
+      setTransfersByPane((prev) => {
+        const list = prev[item.pane_id] ?? [];
+        if (item.done) {
+          const next = list.filter((t) => t.transfer_id !== item.transfer_id);
+          return { ...prev, [item.pane_id]: next };
+        }
+        const exists = list.some((t) => t.transfer_id === item.transfer_id);
+        const next = exists
+          ? list.map((t) => (t.transfer_id === item.transfer_id ? item : t))
+          : [...list, item];
+        return { ...prev, [item.pane_id]: next };
+      });
     });
     return () => {
       void unlistenHk.then((f) => f());
@@ -1668,23 +1680,49 @@ export function App() {
                           >
                             + Folder
                           </button>
-                          {transfer && (
+                          {(transfersByPane[activeStats.backendPaneId]?.length ?? 0) > 1 && (
                             <button
                               className="tb-btn"
                               onClick={() =>
-                                void invoke("sftp_cancel", { paneId: activeStats.backendPaneId })
+                                void invoke("sftp_cancel", {
+                                  paneId: activeStats.backendPaneId,
+                                  transferId: null,
+                                })
                               }
                             >
-                              Cancel
+                              Cancel All
                             </button>
                           )}
                         </div>
 
-                        {transfer && transfer.pane_id === activeStats.backendPaneId && (
-                          <div className="transfer-bar">
-                            {transfer.direction}: {transfer.file_name} ({formatBytes(transfer.bytes_transferred)})
+                        {(transfersByPane[activeStats.backendPaneId] ?? []).map((tx) => (
+                          <div
+                            key={tx.transfer_id}
+                            className="transfer-bar"
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                            }}
+                          >
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {tx.direction}: {tx.file_name} ({formatBytes(tx.bytes_transferred)})
+                            </span>
+                            <button
+                              className="icon-btn"
+                              title="Cancel this transfer"
+                              onClick={() =>
+                                void invoke("sftp_cancel", {
+                                  paneId: activeStats.backendPaneId,
+                                  transferId: tx.transfer_id,
+                                })
+                              }
+                            >
+                              ×
+                            </button>
                           </div>
-                        )}
+                        ))}
                         {activeSftpState.error && (
                           <div className="error-box">{activeSftpState.error}</div>
                         )}

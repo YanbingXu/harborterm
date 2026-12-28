@@ -684,6 +684,7 @@ impl SshManager {
         epoch: u64,
         local_path: &Path,
         remote_dir: &str,
+        overwrite: bool,
         progress_sink: ProgressSink,
     ) -> Result<u64, String> {
         let pane = self.get_verified(window_label, pane_id, epoch, None)?;
@@ -717,7 +718,10 @@ impl SshManager {
             res = sftp.upload(
                 local_path,
                 &remote_path,
-                TransferOptions::default(),
+                TransferOptions {
+                    overwrite,
+                    ..TransferOptions::default()
+                },
                 &cancel,
                 move |done_bytes| {
                     (sink_c)(TransferProgressEvent {
@@ -887,7 +891,12 @@ impl SshManager {
         sftp.delete(&remote_path).await.map_err(format_ssh_error)
     }
 
-    pub fn cancel_transfers(&self, window_label: &str, pane_id: u32) -> Result<(), String> {
+    pub fn cancel_transfers(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        transfer_id: Option<u64>,
+    ) -> Result<(), String> {
         let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
         let pane = panes
             .get(&pane_id)
@@ -895,15 +904,18 @@ impl SshManager {
         if pane.window_label != window_label {
             return Err("unauthorized window".into());
         }
-        let tokens: Vec<CancellationToken> = pane
+        let guard = pane
             .active_transfers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for t in tokens {
-            t.cancel();
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tid) = transfer_id {
+            if let Some(token) = guard.get(&tid) {
+                token.cancel();
+            }
+        } else {
+            for t in guard.values() {
+                t.cancel();
+            }
         }
         Ok(())
     }

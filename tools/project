@@ -582,6 +582,58 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         return 0 if all_pass else 1
 
+    if target in ("m1", "m2"):
+        run_dir = create_run_dir(f"verify-{target}")
+        sha = git_full_sha()
+        latest_by_id: dict[str, dict[str, Any]] = {}
+        if RUNS_DIR.exists():
+            for ev_file in sorted(RUNS_DIR.rglob("evidence.json")):
+                try:
+                    data = json.loads(ev_file.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                items = data if isinstance(data, list) else [data]
+                for item in items:
+                    if isinstance(item, dict) and item.get("source_commit") == sha:
+                        tid = str(item.get("test_id", ""))
+                        if tid:
+                            latest_by_id[tid] = item
+
+        unit_ok = latest_by_id.get("M1-CORE-UNIT", {}).get("result") == "PASS"
+        ssh_ok = latest_by_id.get("M2-SSH-INTEROP", {}).get("result") == "PASS"
+        d1_ok = latest_by_id.get("M0-D-D1-BUILD", {}).get("result") == "PASS"
+
+        if target == "m1":
+            gates = {
+                "M1-CORE-UNIT": "PASS" if unit_ok else "NOT_RUN",
+                "M2-SSH-INTEROP": "PASS" if ssh_ok else "NOT_RUN",
+                "M0-D-D1-BUILD": "PASS" if d1_ok else "NOT_RUN",
+                "M0-C-NATIVE-E2E": "NOT_RUN",
+            }
+            overall = "INCONCLUSIVE" if (unit_ok and ssh_ok and d1_ok) else "NOT_RUN"
+            note = "Core unit, real OpenSSH interop, and D1 release bundle verified; native WDIO/XCUI cold-run E2E remains NOT_RUN."
+        else:
+            gates = {
+                "M1-CORE-UNIT": "PASS" if unit_ok else "NOT_RUN",
+                "M2-SSH-INTEROP (B01-03/B10-13/B16/B18/B22-unicode/posix-rename)": "PASS" if ssh_ok else "NOT_RUN",
+                "B05-B09-FULL-PAM-AGENT-MATRIX": "NOT_RUN",
+                "X03-X04-XQUARTZ-GUI": "BLOCKED",
+            }
+            overall = "INCONCLUSIVE" if (unit_ok and ssh_ok) else "NOT_RUN"
+            note = "Subset of M2 matrix verified on real OpenSSH 9.9p2; full PAM/Agent matrix is NOT_RUN and X11 GUI is BLOCKED pending XQuartz."
+
+        rec = make_evidence(
+            test_id=f"VERIFY-{target.upper()}",
+            result=overall,
+            attempts=1,
+            build_profile="release",
+            metrics={"gates": gates, "matched_commit_evidence_ids": sorted(latest_by_id.keys())},
+            notes=note,
+        )
+        (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(rec, indent=2))
+        return 0 if overall == "PASS" else 1
+
     rec = make_evidence(
         test_id=f"VERIFY-{target.upper()}",
         result="NOT_RUN",

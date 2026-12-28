@@ -11,7 +11,7 @@ rust-version.workspace = true
 # Same version russh 0.66 uses; key generation needs a CSPRNG.
 rand = { version = "0.10", features = ["thread_rng"] }
 russh = { version = "0.66.2", features = ["des", "dsa"] }
-russh-sftp = "3.0.1"
+russh-sftp = "4.0.0"
 thiserror.workspace = true
 tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", default-features = false }

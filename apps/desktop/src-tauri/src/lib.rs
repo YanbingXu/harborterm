@@ -618,6 +618,7 @@ async fn sftp_upload(
     epoch: u64,
     grant_id: String,
     remote_dir: String,
+    overwrite: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let label = verify_main_window(&window)?.to_string();
@@ -634,6 +635,7 @@ async fn sftp_upload(
             epoch,
             &local_path,
             &remote_dir,
+            overwrite.unwrap_or(false),
             progress_sink,
         )
         .await
@@ -718,10 +720,11 @@ async fn sftp_delete(
 fn sftp_cancel(
     window: WebviewWindow,
     pane_id: u32,
+    transfer_id: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let label = verify_main_window(&window)?;
-    state.ssh.cancel_transfers(label, pane_id)
+    state.ssh.cancel_transfers(label, pane_id, transfer_id)
 }
 
 fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {

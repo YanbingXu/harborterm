@@ -277,16 +277,34 @@ impl SftpClient {
         if let Some(mode) = mode {
             let _ = self.set_mode(&tmp, mode & 0o7777).await;
         }
-        // HarborTerm contracts/files.md hard rule:
-        // Destructive remove-then-rename is strictly forbidden. Until
-        // posix-rename@openssh.com (russh-sftp 4.x) is enabled and negotiated,
-        // refuse overwriting an existing file in place and keep the original intact.
+        // HarborTerm ADR-003 & contracts/files.md:
+        // Destructive remove-then-rename is strictly forbidden. When replacing an
+        // existing destination, negotiate and use `posix-rename@openssh.com` v1.
+        // If the remote server does not advertise the extension, clean up `tmp`
+        // and refuse overwrite while keeping the original file intact.
         if replaced {
-            let _ = self.inner.remove_file(&tmp).await;
-            return Err(SshError::AtomicReplaceUnsupported {
-                target: remote.to_owned(),
-                staged_temp: tmp,
-            });
+            match self.inner.posix_rename(&tmp, remote).await {
+                Ok(true) => return Ok(n),
+                Ok(false) => {
+                    let _ = self.inner.remove_file(&tmp).await;
+                    return Err(SshError::AtomicReplaceUnsupported {
+                        target: remote.to_owned(),
+                        staged_temp: tmp,
+                    });
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !matches!(e, SftpError::Status(_)) {
+                        return Err(SshError::CommitOutcomeUnknown {
+                            target: remote.to_owned(),
+                            staged_temp: tmp,
+                            reason: msg,
+                        });
+                    }
+                    let _ = self.inner.remove_file(&tmp).await;
+                    return Err(e.into());
+                }
+            }
         }
         if let Err(e) = self.inner.rename(&tmp, remote).await {
             let msg = e.to_string();

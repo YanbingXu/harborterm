@@ -297,11 +297,63 @@ async fn b01_b02_b03_b12_b18_production_ssh_manager_host_key_sftp_and_epoch() {
             conn.epoch,
             &local_src,
             &remote_dir_str,
+            false,
             progress_noop.clone(),
         )
         .await
         .expect("sftp_upload");
     assert_eq!(uploaded, payload_bytes.len() as u64);
+
+    // ADR-003 + russh-sftp 4.0.0: overwrite=true uses true posix-rename@openssh.com atomic replacement
+    let v2_bytes = b"atomic-posix-rename-v2-payload\n";
+    let local_src_v2 = state_dir.path().join("upload_sample.bin");
+    std::fs::write(&local_src_v2, v2_bytes).expect("write v2 payload");
+    let replaced_bytes = mgr
+        .sftp_upload(
+            "main",
+            conn.pane_id,
+            conn.epoch,
+            &local_src_v2,
+            &remote_dir_str,
+            true,
+            progress_noop.clone(),
+        )
+        .await
+        .expect("posix-rename atomic overwrite should succeed on OpenSSH 9.9p2");
+    assert_eq!(replaced_bytes, v2_bytes.len() as u64);
+    assert_eq!(
+        std::fs::read(remote_dir.join("upload_sample.bin")).unwrap(),
+        v2_bytes
+    );
+
+    // Restore original payload for subsequent download check & verify B22 special filenames (spaces/CJK/Emoji)
+    std::fs::write(&local_src, &payload_bytes).expect("restore local_src");
+    mgr.sftp_upload(
+        "main",
+        conn.pane_id,
+        conn.epoch,
+        &local_src,
+        &remote_dir_str,
+        true,
+        progress_noop.clone(),
+    )
+    .await
+    .expect("restore via posix-rename");
+
+    let special_name = "测试 文件 🚀.txt";
+    let special_local = state_dir.path().join(special_name);
+    std::fs::write(&special_local, b"b22-unicode-ok").unwrap();
+    mgr.sftp_upload(
+        "main",
+        conn.pane_id,
+        conn.epoch,
+        &special_local,
+        &remote_dir_str,
+        false,
+        progress_noop.clone(),
+    )
+    .await
+    .expect("upload B22 unicode/space/emoji filename");
 
     let (_canon, entries) = mgr
         .sftp_list("main", conn.pane_id, conn.epoch, &remote_dir_str)
