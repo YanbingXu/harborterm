@@ -21,6 +21,7 @@ import {
   ThemePresetId,
 } from "./settings";
 import {
+  collectPanes,
   countPanes,
   findFirstPaneId,
   PaneDescriptor,
@@ -900,6 +901,57 @@ export function App() {
     closePaneInTab(activeTab.id, activeTab.activePaneId);
   }, [activeTab, closePaneInTab]);
 
+  const closeTabById = useCallback(
+    (tabId: string) => {
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const tab = tabs[idx];
+      const panesInTab = collectPanes(tab.root);
+
+      const sftpKeysToDelete: string[] = [];
+      for (const p of panesInTab) {
+        const st = statsMap[p.id];
+        if (st && st.backendPaneId > 0) {
+          sftpKeysToDelete.push(sftpKeyOf(st.backendPaneId, st.epoch));
+        }
+        controller.disposePane(p.id);
+      }
+      setStatsMap((prev) => {
+        const next = { ...prev };
+        for (const p of panesInTab) delete next[p.id];
+        return next;
+      });
+      if (sftpKeysToDelete.length > 0) {
+        setSftpByPane((prev) => {
+          const next = { ...prev };
+          for (const k of sftpKeysToDelete) delete next[k];
+          return next;
+        });
+      }
+
+      if (tabs.length === 1) {
+        const freshId = nextId("pane");
+        setTabs([
+          {
+            ...tab,
+            title: "Local zsh",
+            root: { type: "pane", pane: { id: freshId, title: "Local zsh", kind: "local" } },
+            activePaneId: freshId,
+          },
+        ]);
+        return;
+      }
+
+      const nextTabs = tabs.filter((t) => t.id !== tab.id);
+      setTabs(nextTabs);
+      if (activeTabId === tab.id) {
+        const fallbackTab = nextTabs[Math.max(0, idx - 1)];
+        setActiveTabId(fallbackTab.id);
+      }
+    },
+    [activeTabId, controller, statsMap, tabs]
+  );
+
   const openFindBar = useCallback(() => {
     setFindOpen(true);
     requestAnimationFrame(() => {
@@ -1392,14 +1444,34 @@ export function App() {
           {tabs.map((tab) => {
             const paneTotal = countPanes(tab.root);
             return (
-              <button
+              <div
                 key={tab.id}
+                role="tab"
+                aria-selected={tab.id === activeTab?.id}
                 className={`tab-item ${tab.id === activeTab?.id ? "tab-active" : ""}`}
                 onClick={() => setActiveTabId(tab.id)}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    closeTabById(tab.id);
+                  }
+                }}
               >
-                {tab.title}
-                {paneTotal > 1 ? ` (${paneTotal})` : ""}
-              </button>
+                <span className="tab-label">
+                  {tab.title}
+                  {paneTotal > 1 ? ` (${paneTotal})` : ""}
+                </span>
+                <button
+                  className="tab-close-btn"
+                  title="Close Tab (⌘W)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTabById(tab.id);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
             );
           })}
           <button className="tb-btn" title="New Local Tab (⌘T)" onClick={createLocalTab}>
