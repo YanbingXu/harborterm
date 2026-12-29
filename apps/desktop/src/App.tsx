@@ -341,7 +341,6 @@ function PaneSurface({
   broadcastActive,
   controller,
   onFocus,
-  onSplit,
   onClose,
 }: {
   pane: PaneDescriptor;
@@ -351,7 +350,6 @@ function PaneSurface({
   broadcastActive: boolean;
   controller: TerminalController;
   onFocus: (paneId: string) => void;
-  onSplit: (paneId: string, direction: SplitDirection) => void;
   onClose: (paneId: string) => void;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -390,26 +388,6 @@ function PaneSurface({
           </span>
           <div className="pane-header-actions">
             <button
-              className="pane-mini-btn"
-              title="左右分屏 (⌘D)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSplit(pane.id, "horizontal");
-              }}
-            >
-              <IconSplitH size={12} />
-            </button>
-            <button
-              className="pane-mini-btn"
-              title="上下分屏 (⇧⌘D)"
-              onClick={(e) => {
-                e.stopPropagation();
-                onSplit(pane.id, "vertical");
-              }}
-            >
-              <IconSplitV size={12} />
-            </button>
-            <button
               className="pane-mini-btn close"
               title="关闭窗格 (⌘W)"
               onClick={(e) => {
@@ -435,7 +413,6 @@ function SplitTreeView({
   broadcastActive,
   controller,
   onFocus,
-  onSplit,
   onClose,
   onResizeSplit,
 }: {
@@ -446,7 +423,6 @@ function SplitTreeView({
   broadcastActive: boolean;
   controller: TerminalController;
   onFocus: (paneId: string) => void;
-  onSplit: (paneId: string, direction: SplitDirection) => void;
   onClose: (paneId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
 }) {
@@ -464,7 +440,6 @@ function SplitTreeView({
         broadcastActive={broadcastActive}
         controller={controller}
         onFocus={onFocus}
-        onSplit={onSplit}
         onClose={onClose}
       />
     );
@@ -511,7 +486,6 @@ function SplitTreeView({
           broadcastActive={broadcastActive}
           controller={controller}
           onFocus={onFocus}
-          onSplit={onSplit}
           onClose={onClose}
           onResizeSplit={onResizeSplit}
         />
@@ -531,7 +505,6 @@ function SplitTreeView({
           broadcastActive={broadcastActive}
           controller={controller}
           onFocus={onFocus}
-          onSplit={onSplit}
           onClose={onClose}
           onResizeSplit={onResizeSplit}
         />
@@ -2882,7 +2855,6 @@ export function App() {
                       prev.map((t) => (t.id === tab.id ? { ...t, activePaneId: pid } : t))
                     );
                   }}
-                  onSplit={(pid, dir) => splitPane(tab.id, pid, dir)}
                   onClose={(pid) => closePaneInTab(tab.id, pid)}
                   onResizeSplit={(splitId, ratio) => {
                     setTabs((prev) =>
