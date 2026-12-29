@@ -2042,8 +2042,8 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <header className="titlebar" data-tauri-drag-region>
-        <div className="traffic-light-spacer" />
+      <header className="titlebar" data-tauri-drag-region="deep">
+        <div className="traffic-light-spacer" data-tauri-drag-region />
         <button
           className={`tb-icon-btn ${sidebarOpen ? "active" : ""}`}
           title="切换左侧边栏 (⌘\)"
@@ -2051,7 +2051,7 @@ export function App() {
         >
           <IconSidebar size={15} />
         </button>
-        <div className="tab-strip">
+        <div className="tab-strip" data-tauri-drag-region>
           {tabs.map((tab) => {
             const paneTotal = countPanes(tab.root);
             const tabActiveStats = statsMap[tab.activePaneId];
