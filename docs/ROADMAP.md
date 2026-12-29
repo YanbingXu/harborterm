@@ -1,7 +1,7 @@
 # HarborTerm 修订版阶段迭代路线图（Roadmap）
 
-- **最后更新**：2026-12-28
-- **对齐提交**：`3fdbb36351ae3591f7130b9517539b2e05786d1d`
+- **最后更新**：2026-12-29
+- **对齐提交**：`db2e418`（已推送至 `origin/main`）
 - **修订依据**：经独立只读审查（Codex `gpt-6.1-sol`）复核后，严格对齐 [AGENTS.md](../AGENTS.md)（禁止越界抢跑、先契约后代码）、[PRODUCT.md](../PRODUCT.md)、[SECURITY.md](../SECURITY.md) 与 [acceptance/manifest.yaml](../acceptance/manifest.yaml)。
 
 > **重要原则**：以下四阶段是对 `M0–M6` 的工作组织方式，**绝不替代或放宽** [acceptance/manifest.yaml](../acceptance/manifest.yaml) 中的任何必选门禁。
@@ -45,8 +45,9 @@
 | **字体 / 字号 / 主题 / 跟随系统设置** | **保留，归 Phase 2（M3）** | 属于 V1 既定体验项（见 `PRODUCT.md` / `DESIGN.md`） |
 | **X11 图形转发** | **拆分**：`X01–X05` 实测归 **Phase 1（M0 前置）**；完整 GUI 产品化归 **V1.1/V1.2** | 需本机安装 XQuartz 与真实 Linux GUI 目标 |
 | **SFTP `raw-string`（`B22`）升级** | **提前至 Phase 2（M2）**，不与可选 M5 绑定 | 按 `OPEN_SOURCE_RESEARCH.md` 核验目标 `russh-sftp` 版本与 API |
-| **广播输入（Broadcast Input / MultiExec）** | **移回 V1.2**（属于 `PRODUCT.md` 明确的 V1 非目标） | 如需提前，必须先获批正式范围变更并定义认证/OTP/IME 隔离规则 |
-| **命令片段库（Snippets）** | **移回 V2.0** | 如需提前，必须先获批范围变更并定义执行确认与秘密隔离策略 |
-| **SSH 端口转发（`-L` / `-D`）产品化** | **移回 V2.0**（协议层 `forward.rs` 已就绪，但 V1 不抢跑 UI） | 如需提前，需先批准范围变更并补齐监听策略、连接预算与关闭确认契约 |
+| **广播输入（Broadcast Input / MultiExec）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 支持按多窗格标签页切换（`⇧⌘I`），橙色边框 + 状态栏徽标防忘关 |
+| **历史命令与常用片段（History & Snippets）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 右侧可折叠抽屉（`⇧⌘H`），自动过滤敏感词，支持单击回填与双击执行 |
+| **SSH `-L` 本地端口转发（Tunneling）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 仅绑定回环 `127.0.0.1`，会话关闭通过 `CancellationToken` 自动回收 |
+| **远程 Linux 资源监控与 `⌘K` 命令面板** | **✅ 已于 Beta 提前落地（`db2e418`）** | 独立只读 SSH 通道每 4s 采样 `/proc` 与 `df`，非 Linux 静默隐藏 |
 | **会话日志录制（Session Logging）** | **暂缓，需先走正式契约变更** | 当前 `contracts/session.md` 禁止持久化终端输入/输出全文，必须先完成受保护契约与 `SECURITY.md` 评审 |
 | **JSON Profile 导出 / 导入** | **作为待批准增量** | 需先冻结字段白名单、schema version、ID 冲突与跳板引用事务规则，严禁导出/导入信任记录或秘密 |
