@@ -35,6 +35,11 @@ fn main() {
             "sftp_save_edited",
             "sftp_discard_edit",
             "sftp_cancel",
+            "ssh_sample_resources",
+            "ssh_start_local_forward",
+            "ssh_stop_local_forward",
+            "ssh_list_local_forwards",
+            "open_external_url",
         ]),
     );
     tauri_build::try_build(attrs).expect("failed to run tauri-build");

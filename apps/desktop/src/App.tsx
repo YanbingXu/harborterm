@@ -31,6 +31,140 @@ import {
   splitPaneInTree,
   updateSplitRatio,
 } from "./splitTree";
+import {
+  CommandInputTracker,
+  HistoryEntry,
+  loadHistory,
+  loadSnippets,
+  recordHistoryCommand,
+  saveHistory,
+  saveSnippets,
+  SnippetEntry,
+} from "./historyStore";
+import { HistoryDrawer } from "./HistoryDrawer";
+import { CommandPalette, PaletteAction, PaletteProfile } from "./CommandPalette";
+import {
+  IconBroadcast,
+  IconClose,
+  IconDownload,
+  IconEdit,
+  IconFile,
+  IconFolder,
+  IconGear,
+  IconHistory,
+  IconKey,
+  IconLink,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconSidebar,
+  IconSplitH,
+  IconSplitV,
+  IconTrash,
+  IconUp,
+  IconUpload,
+} from "./icons";
+
+interface PortForwardInfo {
+  forward_id: number;
+  bind_addr: string;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+}
+
+const SESSION_COLOR_PALETTE = [
+  "#3fb950", // emerald (dev/container)
+  "#4c9aff", // blue (host/bastion)
+  "#f0883e", // amber (staging)
+  "#f85149", // red (production/critical)
+  "#a371f7", // violet (gpu/lab)
+  "#8b949e", // slate (default)
+];
+const SESSION_COLORS_KEY = "harborterm.sessionColors.v1";
+const STARTUP_COMMANDS_KEY = "harborterm.startupCommands.v1";
+
+function loadStartupCommands(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(STARTUP_COMMANDS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStartupCommands(map: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(STARTUP_COMMANDS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota
+  }
+}
+
+function loadSessionColors(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(SESSION_COLORS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+interface RemoteResourceSample {
+  supported: boolean;
+  cpu_total_ticks: number;
+  cpu_idle_ticks: number;
+  load_1m: number | null;
+  mem_total_kb: number;
+  mem_used_kb: number;
+  disk_mount: string;
+  disk_total_kb: number;
+  disk_used_kb: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  sampled_at_ms: number;
+}
+
+interface ResourceMetricsView {
+  supported: boolean;
+  cpuPct: number | null;
+  load1m: number | null;
+  memUsedGb: number;
+  memTotalGb: number;
+  memPct: number;
+  diskMount: string;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  diskPct: number;
+  rxKbps: number | null;
+  txKbps: number | null;
+}
+
+function formatCleanError(raw: string): string {
+  const trimmed = raw.trim();
+  // Deduplicate repeated "X: X" segments like "Permission denied: Permission denied"
+  const parts = trimmed.split(": ");
+  if (parts.length >= 2) {
+    const deduped: string[] = [];
+    for (const p of parts) {
+      if (deduped.length === 0 || deduped[deduped.length - 1].toLowerCase() !== p.toLowerCase()) {
+        deduped.push(p);
+      }
+    }
+    return deduped.join(": ");
+  }
+  return trimmed;
+}
+
+function formatRate(kbps: number | null): string {
+  if (kbps === null || !Number.isFinite(kbps) || kbps < 0) return "0K/s";
+  if (kbps >= 1024) return `${(kbps / 1024).toFixed(1)}M/s`;
+  return `${Math.round(kbps)}K/s`;
+}
 
 type SidebarMode = "sessions" | "sftp";
 
@@ -204,6 +338,7 @@ function PaneSurface({
   isActive,
   visible,
   showHeader,
+  broadcastActive,
   controller,
   onFocus,
   onSplit,
@@ -213,6 +348,7 @@ function PaneSurface({
   isActive: boolean;
   visible: boolean;
   showHeader: boolean;
+  broadcastActive: boolean;
   controller: TerminalController;
   onFocus: (paneId: string) => void;
   onSplit: (paneId: string, direction: SplitDirection) => void;
@@ -237,7 +373,9 @@ function PaneSurface({
 
   return (
     <div
-      className={`pane-surface ${isActive ? "pane-active" : "pane-inactive"}`}
+      className={`pane-surface ${showHeader ? "pane-multi" : "pane-single"} ${
+        isActive ? "pane-active" : "pane-inactive"
+      } ${broadcastActive ? "pane-broadcast" : ""}`}
       data-pane-id={pane.id}
       onMouseDown={() => {
         onFocus(pane.id);
@@ -253,33 +391,33 @@ function PaneSurface({
           <div className="pane-header-actions">
             <button
               className="pane-mini-btn"
-              title="Split Horizontally (⌘D)"
+              title="左右分屏 (⌘D)"
               onClick={(e) => {
                 e.stopPropagation();
                 onSplit(pane.id, "horizontal");
               }}
             >
-              ◫
+              <IconSplitH size={12} />
             </button>
             <button
               className="pane-mini-btn"
-              title="Split Vertically (⇧⌘D)"
+              title="上下分屏 (⇧⌘D)"
               onClick={(e) => {
                 e.stopPropagation();
                 onSplit(pane.id, "vertical");
               }}
             >
-              ⬓
+              <IconSplitV size={12} />
             </button>
             <button
               className="pane-mini-btn close"
-              title="Close Pane (⌘W)"
+              title="关闭窗格 (⌘W)"
               onClick={(e) => {
                 e.stopPropagation();
                 onClose(pane.id);
               }}
             >
-              ×
+              <IconClose size={11} />
             </button>
           </div>
         </div>
@@ -294,6 +432,7 @@ function SplitTreeView({
   activePaneId,
   visible,
   showHeaders,
+  broadcastActive,
   controller,
   onFocus,
   onSplit,
@@ -304,6 +443,7 @@ function SplitTreeView({
   activePaneId: string;
   visible: boolean;
   showHeaders: boolean;
+  broadcastActive: boolean;
   controller: TerminalController;
   onFocus: (paneId: string) => void;
   onSplit: (paneId: string, direction: SplitDirection) => void;
@@ -321,6 +461,7 @@ function SplitTreeView({
         isActive={visible && node.pane.id === activePaneId}
         visible={visible}
         showHeader={showHeaders}
+        broadcastActive={broadcastActive}
         controller={controller}
         onFocus={onFocus}
         onSplit={onSplit}
@@ -367,6 +508,7 @@ function SplitTreeView({
           activePaneId={activePaneId}
           visible={visible}
           showHeaders={showHeaders}
+          broadcastActive={broadcastActive}
           controller={controller}
           onFocus={onFocus}
           onSplit={onSplit}
@@ -386,6 +528,7 @@ function SplitTreeView({
           activePaneId={activePaneId}
           visible={visible}
           showHeaders={showHeaders}
+          broadcastActive={broadcastActive}
           controller={controller}
           onFocus={onFocus}
           onSplit={onSplit}
@@ -460,6 +603,42 @@ export function App() {
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingPasteText, setPendingPasteText] = useState<string | null>(null);
 
+  // UI/UX v2: Resizable sidebar, SFTP hidden files, History/Snippets drawer, Command Palette, Broadcast Input, Remote Resources
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => settings.sidebarWidth);
+  const [sidebarDragging, setSidebarDragging] = useState(false);
+  const [showHiddenFiles, setShowHiddenFiles] = useState(false);
+  const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(
+    () => settings.historyDrawerOpen
+  );
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>(() => loadHistory());
+  const [snippets, setSnippets] = useState<SnippetEntry[]>(() => loadSnippets());
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [broadcastByTab, setBroadcastByTab] = useState<Record<string, boolean>>({});
+  const [pendingDeleteProfile, setPendingDeleteProfile] = useState<SshProfile | null>(null);
+  const [resourceView, setResourceView] = useState<ResourceMetricsView | null>(null);
+  const [resourcePopoverOpen, setResourcePopoverOpen] = useState(false);
+  const [x11DiagOpen, setX11DiagOpen] = useState(false);
+  const [sessionColors, setSessionColors] = useState<Record<string, string>>(() =>
+    loadSessionColors()
+  );
+  const [startupCommands, setStartupCommands] = useState<Record<string, string>>(() =>
+    loadStartupCommands()
+  );
+  const [draftStartupCmd, setDraftStartupCmd] = useState("");
+  const [editingStartupProfile, setEditingStartupProfile] = useState<{
+    profile: SshProfile;
+    value: string;
+  } | null>(null);
+  const startupFiredRef = useRef<Set<string>>(new Set());
+  const [tunnelsOpen, setTunnelsOpen] = useState(false);
+  const [activeTunnels, setActiveTunnels] = useState<PortForwardInfo[]>([]);
+  const [tunnelLocalPort, setTunnelLocalPort] = useState("8888");
+  const [tunnelRemoteHost, setTunnelRemoteHost] = useState("127.0.0.1");
+  const [tunnelRemotePort, setTunnelRemotePort] = useState("8888");
+  const [tunnelError, setTunnelError] = useState<string | null>(null);
+  const prevResourceSampleRef = useRef<{ key: string; sample: RemoteResourceSample } | null>(null);
+  const commandTrackerRef = useRef<CommandInputTracker>(new CommandInputTracker());
+
   // P0-3: Per-(paneId, epoch) isolated SFTP state + latest request sequence per pane
   const [sftpByPane, setSftpByPane] = useState<Record<string, SftpPaneState>>({});
   const sftpSeqByPaneRef = useRef<Record<string, number>>({});
@@ -467,6 +646,11 @@ export function App() {
   const [dragHovering, setDragHovering] = useState(false);
 
   const osc7CallbackRef = useRef<(uiPaneId: string, host: string, path: string) => void>(() => {});
+  const userInputCallbackRef = useRef<(uiPaneId: string, data: string) => void>(() => {});
+  const rightClickPasteRef = useRef<(uiPaneId: string) => void>(() => {});
+  const linkActivateRef = useRef<(uiPaneId: string, kind: "url" | "path", value: string) => void>(
+    () => {}
+  );
 
   const controllerRef = useRef<TerminalController | null>(null);
   if (!controllerRef.current) {
@@ -476,6 +660,15 @@ export function App() {
       },
       (uiPaneId, host, path) => {
         osc7CallbackRef.current(uiPaneId, host, path);
+      },
+      (uiPaneId, data) => {
+        userInputCallbackRef.current(uiPaneId, data);
+      },
+      (uiPaneId) => {
+        rightClickPasteRef.current(uiPaneId);
+      },
+      (uiPaneId, kind, value) => {
+        linkActivateRef.current(uiPaneId, kind, value);
       }
     );
   }
@@ -537,7 +730,221 @@ export function App() {
       cursorBlink: settings.cursorBlink,
       optionAsMeta: settings.optionAsMeta,
     });
+    controller.setInteractionOptions({
+      copyOnSelect: settings.copyOnSelect,
+      rightClickPaste: settings.rightClickPaste,
+      logHighlight: settings.logHighlight,
+    });
   }, [controller, settings, systemPrefersDark]);
+
+  // Persist history drawer open/closed preference
+  useEffect(() => {
+    setSettings((prev) =>
+      prev.historyDrawerOpen === historyDrawerOpen
+        ? prev
+        : { ...prev, historyDrawerOpen }
+    );
+  }, [historyDrawerOpen]);
+
+  const cycleProfileColor = useCallback((profileId: string) => {
+    setSessionColors((prev) => {
+      const cur = prev[profileId];
+      const idx = cur ? SESSION_COLOR_PALETTE.indexOf(cur) : -1;
+      const nextColor = SESSION_COLOR_PALETTE[(idx + 1) % SESSION_COLOR_PALETTE.length];
+      const next = { ...prev, [profileId]: nextColor };
+      try {
+        window.localStorage.setItem(SESSION_COLORS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota
+      }
+      return next;
+    });
+  }, []);
+
+  const refreshActiveTunnels = useCallback(async () => {
+    if (activeStats?.kind !== "ssh" || activeStats.backendPaneId <= 0) {
+      setActiveTunnels([]);
+      return;
+    }
+    try {
+      const list = await invoke<PortForwardInfo[]>("ssh_list_local_forwards", {
+        paneId: activeStats.backendPaneId,
+      });
+      setActiveTunnels(list);
+    } catch {
+      setActiveTunnels([]);
+    }
+  }, [activeStats?.backendPaneId, activeStats?.kind]);
+
+  useEffect(() => {
+    void refreshActiveTunnels();
+  }, [refreshActiveTunnels]);
+
+  // Execute optional per-profile Startup Command once after SSH pane connects
+  useEffect(() => {
+    for (const tab of tabs) {
+      for (const pane of collectPanes(tab.root)) {
+        const pid = pane.sshSpec?.profile_id;
+        if (!pid) continue;
+        const cmd = startupCommands[pid]?.trim();
+        if (!cmd) continue;
+        const st = statsMap[pane.id];
+        if (!st || st.kind !== "ssh" || st.backendPaneId <= 0 || st.error) continue;
+        const fireKey = `${pane.id}:${st.backendPaneId}:${st.epoch}`;
+        if (startupFiredRef.current.has(fireKey)) continue;
+        startupFiredRef.current.add(fireKey);
+        const uiPaneId = pane.id;
+        window.setTimeout(() => {
+          controller.sendRawInput(uiPaneId, `${cmd}\r`);
+        }, 350);
+      }
+    }
+  }, [controller, startupCommands, statsMap, tabs]);
+
+  // Multi-Exec Broadcast Input + Command History Recording
+  userInputCallbackRef.current = (uiPaneId: string, data: string) => {
+    const completed = commandTrackerRef.current.feed(uiPaneId, data);
+    if (completed.length > 0) {
+      const ownerTab = tabs.find((t) => collectPanes(t.root).some((p) => p.id === uiPaneId));
+      const st = statsMap[uiPaneId];
+      const sessionKey =
+        st?.kind === "ssh" && st.sshInfo
+          ? `${st.sshInfo.username}@${st.sshInfo.host}:${st.sshInfo.port}`
+          : "local";
+      const sessionTitle = ownerTab?.title ?? sessionKey;
+      setHistoryEntries((prev) => {
+        let next = prev;
+        for (const cmd of completed) {
+          next = recordHistoryCommand(next, cmd, sessionKey, sessionTitle);
+        }
+        return next;
+      });
+    }
+    const tab = tabs.find((t) => collectPanes(t.root).some((p) => p.id === uiPaneId));
+    if (tab && broadcastByTab[tab.id]) {
+      const peers = collectPanes(tab.root);
+      if (peers.length > 1) {
+        for (const peer of peers) {
+          if (peer.id !== uiPaneId) {
+            controller.sendRawInput(peer.id, data);
+          }
+        }
+      }
+    }
+  };
+
+  rightClickPasteRef.current = (uiPaneId: string) => {
+    void navigator.clipboard
+      .readText()
+      .then((text) => {
+        if (!text) return;
+        if (settings.multilinePasteGuard && (text.includes("\n") || text.includes("\r"))) {
+          setPendingPasteText(text);
+        } else {
+          controller.pasteText(uiPaneId, text);
+        }
+      })
+      .catch(() => {});
+  };
+
+  linkActivateRef.current = (uiPaneId: string, kind: "url" | "path", value: string) => {
+    if (kind === "url") {
+      void invoke("open_external_url", { url: value }).catch(() => {});
+      return;
+    }
+    const st = statsMap[uiPaneId];
+    if (st?.kind === "ssh" && st.backendPaneId > 0 && st.sshInfo?.sftpReady) {
+      setSidebarOpen(true);
+      setSidebarMode("sftp");
+      void loadSftpDir(st.backendPaneId, st.epoch, value, { pauseFollow: true });
+    }
+  };
+
+  // Remote host read-only resource polling (every 4s for active SSH pane)
+  useEffect(() => {
+    setResourceView(null);
+    setResourcePopoverOpen(false);
+    prevResourceSampleRef.current = null;
+    if (
+      !settings.showResourceMonitor ||
+      activeStats?.kind !== "ssh" ||
+      activeStats.backendPaneId <= 0
+    ) {
+      return;
+    }
+    const paneId = activeStats.backendPaneId;
+    const epoch = activeStats.epoch;
+    const sampleKey = `${paneId}:${epoch}`;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      try {
+        const sample = await invoke<RemoteResourceSample>("ssh_sample_resources", {
+          paneId,
+          epoch,
+        });
+        if (cancelled) return;
+        if (!sample.supported) {
+          setResourceView(null);
+          return;
+        }
+        const prev = prevResourceSampleRef.current;
+        let cpuPct: number | null = null;
+        let rxKbps: number | null = null;
+        let txKbps: number | null = null;
+        if (prev && prev.key === sampleKey) {
+          const dticks = sample.cpu_total_ticks - prev.sample.cpu_total_ticks;
+          const didle = sample.cpu_idle_ticks - prev.sample.cpu_idle_ticks;
+          if (dticks > 0) {
+            cpuPct = Math.max(0, Math.min(100, Math.round(((dticks - didle) / dticks) * 100)));
+          }
+          const dtSec = Math.max(0.5, (sample.sampled_at_ms - prev.sample.sampled_at_ms) / 1000);
+          if (sample.net_rx_bytes >= prev.sample.net_rx_bytes) {
+            rxKbps = (sample.net_rx_bytes - prev.sample.net_rx_bytes) / 1024 / dtSec;
+          }
+          if (sample.net_tx_bytes >= prev.sample.net_tx_bytes) {
+            txKbps = (sample.net_tx_bytes - prev.sample.net_tx_bytes) / 1024 / dtSec;
+          }
+        }
+        prevResourceSampleRef.current = { key: sampleKey, sample };
+        const memTotalGb = sample.mem_total_kb / (1024 * 1024);
+        const memUsedGb = sample.mem_used_kb / (1024 * 1024);
+        const memPct =
+          sample.mem_total_kb > 0 ? Math.round((sample.mem_used_kb / sample.mem_total_kb) * 100) : 0;
+        const diskTotalGb = sample.disk_total_kb / (1024 * 1024);
+        const diskUsedGb = sample.disk_used_kb / (1024 * 1024);
+        const diskPct =
+          sample.disk_total_kb > 0
+            ? Math.round((sample.disk_used_kb / sample.disk_total_kb) * 100)
+            : 0;
+        setResourceView({
+          supported: true,
+          cpuPct,
+          load1m: sample.load_1m,
+          memUsedGb,
+          memTotalGb,
+          memPct,
+          diskMount: sample.disk_mount || "/",
+          diskUsedGb,
+          diskTotalGb,
+          diskPct,
+          rxKbps,
+          txKbps,
+        });
+      } catch {
+        // Silent degradation if disconnected or exec disabled
+      }
+    };
+
+    void pollOnce();
+    const timer = window.setInterval(() => {
+      void pollOnce();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeStats?.backendPaneId, activeStats?.epoch, activeStats?.kind, settings.showResourceMonitor]);
 
   const adjustFontSize = useCallback((delta: number | "reset") => {
     setSettings((prev) => ({
@@ -968,56 +1375,84 @@ export function App() {
     }
   }, [activePaneId, controller]);
 
-  const menuRef = useRef({
-    createLocalTab,
-    splitActiveTab,
-    closeActivePane,
-    openFindBar,
-    adjustFontSize,
-    openSettings: () => setSettingsOpen(true),
-  });
+  const toggleActiveTabBroadcast = useCallback(() => {
+    if (!activeTab) return;
+    if (countPanes(activeTab.root) <= 1) return;
+    setBroadcastByTab((prev) => ({ ...prev, [activeTab.id]: !prev[activeTab.id] }));
+  }, [activeTab]);
+
+  const switchRelativeTab = useCallback(
+    (delta: number) => {
+      if (tabs.length <= 1 || !activeTab) return;
+      const idx = tabs.findIndex((t) => t.id === activeTab.id);
+      if (idx === -1) return;
+      const nextIdx = (idx + delta + tabs.length) % tabs.length;
+      setActiveTabId(tabs[nextIdx].id);
+    },
+    [activeTab, tabs]
+  );
+
+  const menuRef = useRef<Record<string, () => void>>({});
   menuRef.current = {
-    createLocalTab,
-    splitActiveTab,
-    closeActivePane,
-    openFindBar,
-    adjustFontSize,
-    openSettings: () => setSettingsOpen(true),
+    "new-tab": createLocalTab,
+    "new-ssh": () => {
+      setSidebarOpen(true);
+      setSidebarMode("sessions");
+      setShowNewProfile(true);
+    },
+    "import-ssh-config": () => {
+      setSidebarOpen(true);
+      setSidebarMode("sessions");
+      void handleImportSshConfig();
+    },
+    "reconnect-ssh": () => {
+      void handleReconnectActiveSsh();
+    },
+    "split-horizontal": () => splitActiveTab("horizontal"),
+    "split-vertical": () => splitActiveTab("vertical"),
+    "close-pane": closeActivePane,
+    "clear-terminal": () => {
+      if (activePaneId) controller.clearTerminal(activePaneId);
+    },
+    "find-terminal": openFindBar,
+    "command-palette": () => setPaletteOpen((v) => !v),
+    "toggle-history": () => setHistoryDrawerOpen((v) => !v),
+    "prev-tab": () => switchRelativeTab(-1),
+    "next-tab": () => switchRelativeTab(1),
+    "focus-sessions": () => {
+      setSidebarOpen(true);
+      setSidebarMode("sessions");
+    },
+    "focus-sftp": () => {
+      setSidebarOpen(true);
+      setSidebarMode("sftp");
+    },
+    "toggle-sidebar": () => setSidebarOpen((v) => !v),
+    "toggle-resources": () =>
+      setSettings((prev) => ({ ...prev, showResourceMonitor: !prev.showResourceMonitor })),
+    "toggle-broadcast": toggleActiveTabBroadcast,
+    "open-tunnels": () => {
+      setTunnelError(null);
+      void refreshActiveTunnels();
+      setTunnelsOpen(true);
+    },
+    "x11-diagnostics": () => {
+      void invoke<X11ProbeStatus>("probe_x11_status")
+        .then((res) => setX11Probe(res))
+        .catch(() => {});
+      setX11DiagOpen(true);
+    },
+    "open-settings": () => setSettingsOpen(true),
+    "zoom-in": () => adjustFontSize(1),
+    "zoom-out": () => adjustFontSize(-1),
+    "zoom-reset": () => adjustFontSize("reset"),
   };
 
   useEffect(() => {
     let cancelled = false;
     let unlistenFn: (() => void) | null = null;
     void listen<string>("harborterm://menu-action", (event) => {
-      switch (event.payload) {
-        case "new-tab":
-          menuRef.current.createLocalTab();
-          break;
-        case "split-horizontal":
-          menuRef.current.splitActiveTab("horizontal");
-          break;
-        case "split-vertical":
-          menuRef.current.splitActiveTab("vertical");
-          break;
-        case "close-pane":
-          menuRef.current.closeActivePane();
-          break;
-        case "find-terminal":
-          menuRef.current.openFindBar();
-          break;
-        case "open-settings":
-          menuRef.current.openSettings();
-          break;
-        case "zoom-in":
-          menuRef.current.adjustFontSize(1);
-          break;
-        case "zoom-out":
-          menuRef.current.adjustFontSize(-1);
-          break;
-        case "zoom-reset":
-          menuRef.current.adjustFontSize("reset");
-          break;
-      }
+      menuRef.current[event.payload]?.();
     }).then((fn) => {
       if (cancelled) fn();
       else unlistenFn = fn;
@@ -1032,6 +1467,26 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        if (paletteOpen) {
+          e.preventDefault();
+          setPaletteOpen(false);
+          return;
+        }
+        if (resourcePopoverOpen) {
+          e.preventDefault();
+          setResourcePopoverOpen(false);
+          return;
+        }
+        if (tunnelsOpen) {
+          e.preventDefault();
+          setTunnelsOpen(false);
+          return;
+        }
+        if (x11DiagOpen) {
+          e.preventDefault();
+          setX11DiagOpen(false);
+          return;
+        }
         if (settingsOpen) {
           e.preventDefault();
           setSettingsOpen(false);
@@ -1048,6 +1503,21 @@ export function App() {
       if (e.key === "\\") {
         e.preventDefault();
         setSidebarOpen((v) => !v);
+      } else if (lower === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (e.shiftKey && lower === "h") {
+        e.preventDefault();
+        setHistoryDrawerOpen((v) => !v);
+      } else if (e.shiftKey && lower === "i") {
+        e.preventDefault();
+        toggleActiveTabBroadcast();
+      } else if (e.shiftKey && (e.key === "[" || e.key === "{")) {
+        e.preventDefault();
+        switchRelativeTab(-1);
+      } else if (e.shiftKey && (e.key === "]" || e.key === "}")) {
+        e.preventDefault();
+        switchRelativeTab(1);
       } else if (lower === "f") {
         e.preventDefault();
         openFindBar();
@@ -1073,7 +1543,20 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [adjustFontSize, closeFindBar, findOpen, openFindBar, settingsOpen, tabs]);
+  }, [
+    adjustFontSize,
+    closeFindBar,
+    findOpen,
+    openFindBar,
+    paletteOpen,
+    resourcePopoverOpen,
+    settingsOpen,
+    switchRelativeTab,
+    tabs,
+    toggleActiveTabBroadcast,
+    tunnelsOpen,
+    x11DiagOpen,
+  ]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -1119,6 +1602,14 @@ export function App() {
       forward_x11: draftForwardX11,
     };
     await invoke("upsert_profile", { profile });
+    if (draftStartupCmd.trim()) {
+      setStartupCommands((prev) => {
+        const next = { ...prev, [profile.id]: draftStartupCmd.trim() };
+        saveStartupCommands(next);
+        return next;
+      });
+    }
+    setDraftStartupCmd("");
     setShowNewProfile(false);
     setDraftName("");
     setDraftGroup("Default");
@@ -1429,6 +1920,149 @@ export function App() {
     return idx <= 0 ? "/" : trimmed.slice(0, idx);
   };
 
+  const activeTabPaneCount = activeTab ? countPanes(activeTab.root) : 1;
+  const activeTabBroadcast = Boolean(
+    activeTab && activeTabPaneCount > 1 && broadcastByTab[activeTab.id]
+  );
+  const activeSessionKey =
+    activeStats?.kind === "ssh" && activeSsh
+      ? `${activeSsh.username}@${activeSsh.host}:${activeSsh.port}`
+      : "local";
+
+  const handleSidebarResizeStart = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setSidebarDragging(true);
+    let latestWidth = sidebarWidth;
+    const onMove = (ev: MouseEvent) => {
+      latestWidth = Math.max(200, Math.min(420, Math.round(ev.clientX)));
+      setSidebarWidth(latestWidth);
+    };
+    const onUp = () => {
+      setSidebarDragging(false);
+      setSettings((prev) => ({ ...prev, sidebarWidth: latestWidth }));
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const handleFillCommand = (cmd: string) => {
+    if (!activePaneId) return;
+    controller.sendRawInput(activePaneId, cmd);
+    controller.focusPane(activePaneId);
+  };
+
+  const handleRunCommand = (cmd: string) => {
+    if (!activePaneId) return;
+    controller.sendRawInput(activePaneId, `${cmd}\r`);
+    controller.focusPane(activePaneId);
+    setHistoryEntries((prev) =>
+      recordHistoryCommand(prev, cmd, activeSessionKey, activeTab?.title ?? activeSessionKey)
+    );
+  };
+
+  const handlePinToSnippet = (cmd: string) => {
+    setSnippets((prev) => {
+      if (prev.some((s) => s.command === cmd)) return prev;
+      const next: SnippetEntry[] = [
+        { id: `snip-${Date.now()}`, label: cmd.slice(0, 32), command: cmd },
+        ...prev,
+      ];
+      saveSnippets(next);
+      return next;
+    });
+  };
+
+  const handleAddSnippet = (label: string, command: string) => {
+    setSnippets((prev) => {
+      const next: SnippetEntry[] = [
+        { id: `snip-${Date.now()}`, label, command },
+        ...prev,
+      ];
+      saveSnippets(next);
+      return next;
+    });
+  };
+
+  const handleDeleteSnippet = (id: string) => {
+    setSnippets((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      saveSnippets(next);
+      return next;
+    });
+  };
+
+  const handleClearHistory = () => {
+    setHistoryEntries([]);
+    saveHistory([]);
+  };
+
+  const paletteProfiles: PaletteProfile[] = profiles.map((p) => ({
+    id: p.id,
+    name: p.name,
+    host: p.host,
+    port: p.port,
+    username: p.username,
+    jumpName: p.jump_profile_id ? profileById.get(p.jump_profile_id)?.name : undefined,
+  }));
+
+  const paletteActions: PaletteAction[] = [
+    { id: "new-local", label: "新建本地终端标签", shortcut: "⌘T", run: createLocalTab },
+    { id: "split-h", label: "左右分屏", shortcut: "⌘D", run: () => splitActiveTab("horizontal") },
+    { id: "split-v", label: "上下分屏", shortcut: "⇧⌘D", run: () => splitActiveTab("vertical") },
+    {
+      id: "toggle-hist",
+      label: historyDrawerOpen ? "隐藏历史命令与片段抽屉" : "打开历史命令与片段抽屉",
+      shortcut: "⇧⌘H",
+      run: () => setHistoryDrawerOpen((v) => !v),
+    },
+    ...(activeTabPaneCount > 1
+      ? [
+          {
+            id: "broadcast",
+            label: activeTabBroadcast ? "关闭多窗格同步输入" : "开启多窗格同步输入 (Multi-Exec)",
+            shortcut: "⇧⌘I",
+            run: toggleActiveTabBroadcast,
+          },
+        ]
+      : []),
+    {
+      id: "toggle-sidebar",
+      label: sidebarOpen ? "隐藏左侧边栏" : "显示左侧边栏",
+      shortcut: "⌘\\",
+      run: () => setSidebarOpen((v) => !v),
+    },
+    {
+      id: "toggle-res",
+      label: settings.showResourceMonitor ? "隐藏底部远程资源监控" : "显示底部远程资源监控",
+      run: () =>
+        setSettings((prev) => ({ ...prev, showResourceMonitor: !prev.showResourceMonitor })),
+    },
+    { id: "find", label: "在终端中查找", shortcut: "⌘F", run: openFindBar },
+    {
+      id: "clear",
+      label: "清空当前终端屏幕",
+      run: () => {
+        if (activePaneId) controller.clearTerminal(activePaneId);
+      },
+    },
+    {
+      id: "tunnels",
+      label: "SSH 端口转发 (Local Port Forwarding / Tunneling)",
+      run: () => {
+        setTunnelError(null);
+        void refreshActiveTunnels();
+        setTunnelsOpen(true);
+      },
+    },
+    { id: "settings", label: "打开偏好设置", shortcut: "⌘,", run: () => setSettingsOpen(true) },
+  ];
+
+  const visibleSftpEntries = activeSftpState.entries.filter(
+    (e) => showHiddenFiles || !e.display_name.startsWith(".")
+  );
+
   const promptJumpProfile = connectPromptProfile?.jump_profile_id
     ? profileById.get(connectPromptProfile.jump_profile_id)
     : undefined;
@@ -1437,18 +2071,38 @@ export function App() {
     <div className="app-shell">
       <header className="titlebar" data-tauri-drag-region>
         <div className="traffic-light-spacer" />
-        <button className="tb-btn" title="Toggle Sidebar (⌘\)" onClick={() => setSidebarOpen((v) => !v)}>
-          ☰
+        <button
+          className={`tb-icon-btn ${sidebarOpen ? "active" : ""}`}
+          title="切换左侧边栏 (⌘\)"
+          onClick={() => setSidebarOpen((v) => !v)}
+        >
+          <IconSidebar size={15} />
         </button>
         <div className="tab-strip">
           {tabs.map((tab) => {
             const paneTotal = countPanes(tab.root);
+            const tabActiveStats = statsMap[tab.activePaneId];
+            const activeDesc = collectPanes(tab.root).find((p) => p.id === tab.activePaneId);
+            const tabCustomColor = activeDesc?.sshSpec?.profile_id
+              ? sessionColors[activeDesc.sshSpec.profile_id]
+              : undefined;
+            const dotClass =
+              tabActiveStats?.error
+                ? "err"
+                : tabActiveStats?.kind === "ssh"
+                ? "ssh"
+                : "";
             return (
               <div
                 key={tab.id}
                 role="tab"
                 aria-selected={tab.id === activeTab?.id}
                 className={`tab-item ${tab.id === activeTab?.id ? "tab-active" : ""}`}
+                style={
+                  tab.id === activeTab?.id && tabCustomColor
+                    ? { borderTop: `2px solid ${tabCustomColor}` }
+                    : undefined
+                }
                 onClick={() => setActiveTabId(tab.id)}
                 onMouseDown={(e) => {
                   if (e.button === 1) {
@@ -1457,114 +2111,127 @@ export function App() {
                   }
                 }}
               >
+                <span
+                  className={`tab-dot ${dotClass}`}
+                  style={
+                    !tabActiveStats?.error && tabCustomColor
+                      ? { background: tabCustomColor, opacity: 1 }
+                      : undefined
+                  }
+                />
                 <span className="tab-label">
                   {tab.title}
                   {paneTotal > 1 ? ` (${paneTotal})` : ""}
                 </span>
                 <button
                   className="tab-close-btn"
-                  title="Close Tab (⌘W)"
+                  title="关闭标签 (⌘W)"
                   onClick={(e) => {
                     e.stopPropagation();
                     closeTabById(tab.id);
                   }}
                 >
-                  ×
+                  <IconClose size={11} />
                 </button>
               </div>
             );
           })}
-          <button className="tb-btn" title="New Local Tab (⌘T)" onClick={createLocalTab}>
-            +
+          <button className="tb-icon-btn" title="新建本地终端 (⌘T)" onClick={createLocalTab}>
+            <IconPlus size={14} />
           </button>
         </div>
         <div className="tb-actions">
-          <button className="tb-btn" onClick={openFindBar} title="Find in Terminal (⌘F)">
-            Find
-          </button>
-          <button className="tb-btn" onClick={() => splitActiveTab("horizontal")} title="Split Horizontal (⌘D)">
-            ◫
-          </button>
-          <button className="tb-btn" onClick={() => splitActiveTab("vertical")} title="Split Vertical (⇧⌘D)">
-            ⬓
+          <button className="tb-icon-btn" onClick={openFindBar} title="页内搜索 (⌘F)">
+            <IconSearch size={15} />
           </button>
           <button
-            className="tb-btn"
-            onClick={() => activePaneId && controller.toggleWebgl(activePaneId, activeRenderer !== "webgl")}
+            className="tb-icon-btn"
+            onClick={() => splitActiveTab("horizontal")}
+            title="左右分屏 (⌘D)"
           >
-            WebGL: {activeRenderer === "webgl" ? "ON" : "OFF"}
+            <IconSplitH size={15} />
           </button>
           <button
-            className="tb-btn"
-            onClick={() =>
-              setSettings((prev) => ({ ...prev, optionAsMeta: !prev.optionAsMeta }))
-            }
+            className="tb-icon-btn"
+            onClick={() => splitActiveTab("vertical")}
+            title="上下分屏 (⇧⌘D)"
           >
-            Opt=Meta: {settings.optionAsMeta ? "ON" : "OFF"}
+            <IconSplitV size={15} />
           </button>
+          {activeTabPaneCount > 1 && (
+            <button
+              className={`tb-icon-btn ${activeTabBroadcast ? "broadcast-on" : ""}`}
+              onClick={toggleActiveTabBroadcast}
+              title={
+                activeTabBroadcast
+                  ? "多窗格同步输入已开启 — 点击关闭 (⇧⌘I)"
+                  : "开启多窗格同步输入 Multi-Exec (⇧⌘I)"
+              }
+            >
+              <IconBroadcast size={15} />
+            </button>
+          )}
           <button
-            className="tb-btn"
-            onClick={() =>
-              setSettings((prev) => {
-                const order: AppearanceMode[] = ["system", "dark", "light"];
-                const next = order[(order.indexOf(prev.appearance) + 1) % order.length];
-                return { ...prev, appearance: next, themePreset: "auto" };
-              })
-            }
-            title="Cycle Appearance: System / Dark / Light"
+            className={`tb-icon-btn ${historyDrawerOpen ? "active" : ""}`}
+            onClick={() => setHistoryDrawerOpen((v) => !v)}
+            title="历史命令与常用片段 (⇧⌘H)"
           >
-            {settings.appearance === "system"
-              ? "◐ System"
-              : settings.appearance === "dark"
-              ? "☾ Dark"
-              : "☀ Light"}
+            <IconHistory size={15} />
           </button>
           <button
-            className="tb-btn"
+            className="tb-icon-btn"
             onClick={() => setSettingsOpen(true)}
-            title="Settings (⌘,)"
+            title="偏好设置 (⌘,)"
           >
-            ⚙
+            <IconGear size={15} />
           </button>
         </div>
       </header>
 
       <div className="workspace">
         {sidebarOpen && (
-          <aside className="sidebar">
-            <div className="sidebar-tabs">
-              <button
-                className={`sidebar-tab ${sidebarMode === "sessions" ? "active" : ""}`}
-                onClick={() => setSidebarMode("sessions")}
-              >
-                Sessions
-              </button>
-              <button
-                className={`sidebar-tab ${sidebarMode === "sftp" ? "active" : ""}`}
-                onClick={() => setSidebarMode("sftp")}
-              >
-                SFTP {activeSsh?.sftpReady ? "●" : ""}
-              </button>
-            </div>
+          <>
+            <aside className="sidebar" style={{ width: sidebarWidth }}>
+              <div className="segmented-wrap">
+                <div className="segmented-control">
+                  <button
+                    className={`seg-btn ${sidebarMode === "sessions" ? "active" : ""}`}
+                    onClick={() => setSidebarMode("sessions")}
+                  >
+                    Sessions
+                  </button>
+                  <button
+                    className={`seg-btn ${sidebarMode === "sftp" ? "active" : ""}`}
+                    onClick={() => setSidebarMode("sftp")}
+                  >
+                    <span>SFTP</span>
+                    {activeSsh?.sftpReady && <span className="sftp-ready-dot" />}
+                  </button>
+                </div>
+              </div>
 
             {sidebarMode === "sessions" ? (
               <div className="sidebar-panel">
                 <div className="panel-toolbar">
                   <input
                     className="input-sm"
-                    placeholder="Search sessions..."
+                    placeholder="搜索会话 (⌘K)..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                   />
-                  <button className="tb-btn" onClick={() => setShowNewProfile((v) => !v)}>
-                    + SSH
+                  <button
+                    className="tb-icon-btn"
+                    title="新建 SSH 会话"
+                    onClick={() => setShowNewProfile((v) => !v)}
+                  >
+                    <IconPlus size={14} />
                   </button>
                   <button
-                    className="tb-btn"
-                    title="Safe allowlist import from ~/.ssh/config"
+                    className="tb-icon-btn"
+                    title="安全导入 ~/.ssh/config"
                     onClick={() => void handleImportSshConfig()}
                   >
-                    Import
+                    <IconDownload size={14} />
                   </button>
                 </div>
 
@@ -1647,6 +2314,12 @@ export function App() {
                         </option>
                       ))}
                     </select>
+                    <input
+                      className="input-sm"
+                      placeholder="Startup Command（可选，如 wsl）"
+                      value={draftStartupCmd}
+                      onChange={(e) => setDraftStartupCmd(e.target.value)}
+                    />
                     <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
                       <input
                         type="checkbox"
@@ -1702,6 +2375,17 @@ export function App() {
                               return (
                                 <div key={`${section.title}-${p.id}`} className="session-row">
                                   <button
+                                    className="session-color-dot"
+                                    style={{
+                                      background: sessionColors[p.id] ?? "var(--accent)",
+                                    }}
+                                    title="点击切换会话颜色标识"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      cycleProfileColor(p.id);
+                                    }}
+                                  />
+                                  <button
                                     className={`icon-btn ${p.favorite ? "fav-on" : ""}`}
                                     title="Toggle Favorite"
                                     onClick={async () => {
@@ -1719,37 +2403,56 @@ export function App() {
                                       <span>{p.name}</span>
                                       {jp && <span className="jump-badge">via {jp.name}</span>}
                                       {p.forward_x11 && <span className="jump-badge">X11</span>}
+                                      {startupCommands[p.id]?.trim() && (
+                                        <span
+                                          className="jump-badge"
+                                          title={`Startup: ${startupCommands[p.id]}`}
+                                        >
+                                          &gt;_
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="session-sub">
                                       {p.username}@{p.host}:{p.port}
                                     </div>
                                   </button>
-                                  {(p.auth_method === "key_file" || p.auth_method === "password") && (
+                                  <div className="hover-actions">
                                     <button
                                       className="icon-btn"
-                                      title="Connect with Password / Key Passphrase"
-                                      onClick={() => void triggerProfileConnect(p, "tab", true)}
+                                      title="设置登录后自动执行命令 (Startup Command)"
+                                      onClick={() =>
+                                        setEditingStartupProfile({
+                                          profile: p,
+                                          value: startupCommands[p.id] ?? "",
+                                        })
+                                      }
                                     >
-                                      🔑
+                                      <IconEdit size={12} />
                                     </button>
-                                  )}
-                                  <button
-                                    className="icon-btn"
-                                    title="Open in Split Pane"
-                                    onClick={() => void triggerProfileConnect(p, "split")}
-                                  >
-                                    ◫
-                                  </button>
-                                  <button
-                                    className="icon-btn"
-                                    title="Delete Profile"
-                                    onClick={async () => {
-                                      await invoke("delete_profile", { id: p.id });
-                                      await reloadProfiles();
-                                    }}
-                                  >
-                                    ×
-                                  </button>
+                                    {(p.auth_method === "key_file" || p.auth_method === "password") && (
+                                      <button
+                                        className="icon-btn"
+                                        title="使用密码 / 密钥口令连接"
+                                        onClick={() => void triggerProfileConnect(p, "tab", true)}
+                                      >
+                                        <IconKey size={13} />
+                                      </button>
+                                    )}
+                                    <button
+                                      className="icon-btn"
+                                      title="在分屏中打开"
+                                      onClick={() => void triggerProfileConnect(p, "split")}
+                                    >
+                                      <IconSplitH size={13} />
+                                    </button>
+                                    <button
+                                      className="icon-btn danger"
+                                      title="删除会话配置"
+                                      onClick={() => setPendingDeleteProfile(p)}
+                                    >
+                                      <IconTrash size={13} />
+                                    </button>
+                                  </div>
                                 </div>
                               );
                             })}
@@ -1763,45 +2466,48 @@ export function App() {
               <div className="sidebar-panel">
                 {activeStats?.kind === "ssh" && activeSsh && activeSftpKey ? (
                   <>
-                    <div className="sftp-banner">
-                      <div className="sftp-host">
-                        {activeSsh.username}@{activeSsh.host}:{activeSsh.port}
-                      </div>
-                      <div className="sftp-meta">
-                        Epoch #{activeStats.epoch} · {activeSsh.sftpStatusNote}
-                      </div>
-                      <div className="sftp-follow-row">
-                        {activeSsh.sftpReady && (
-                          <button
-                            className={`tb-btn ${activeSftpState.follow ? "btn-active" : ""}`}
-                            onClick={() => {
-                              const next = !activeSftpState.follow;
-                              updateSftpState(activeSftpKey, (prev) => ({
-                                ...prev,
-                                follow: next,
-                                followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
-                              }));
-                            }}
-                          >
-                            Follow: {activeSftpState.follow ? "ON" : "OFF"}
-                          </button>
-                        )}
-                        <button
-                          className="tb-btn"
-                          title="Reconnect this SSH pane"
-                          onClick={handleReconnectActiveSsh}
-                        >
-                          Reconnect
-                        </button>
-                      </div>
-                      {activeSsh.sftpReady && (
+                    <div className="sftp-compact-head">
+                      <div className="sftp-identity-row">
                         <div
-                          className="follow-status"
-                          style={{ marginTop: 4 }}
-                          title={activeSftpState.followStatus}
+                          className="sftp-host-pill"
+                          title={`${activeSsh.username}@${activeSsh.host}:${activeSsh.port} · ${activeSsh.sftpStatusNote}`}
                         >
-                          {activeSftpState.followStatus}
+                          <span
+                            className={`tab-dot ${activeSsh.sftpReady ? "ssh" : "err"}`}
+                          />
+                          <span className="sftp-host-text">
+                            {activeSsh.username}@{activeSsh.host}:{activeSsh.port}
+                          </span>
                         </div>
+                        <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
+                          {activeSsh.sftpReady && (
+                            <button
+                              className={`sftp-pill-btn ${activeSftpState.follow ? "on" : ""}`}
+                              title={activeSftpState.followStatus}
+                              onClick={() => {
+                                const next = !activeSftpState.follow;
+                                updateSftpState(activeSftpKey, (prev) => ({
+                                  ...prev,
+                                  follow: next,
+                                  followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
+                                }));
+                              }}
+                            >
+                              <IconLink size={11} />
+                              <span>{activeSftpState.follow ? "跟随" : "暂停"}</span>
+                            </button>
+                          )}
+                          <button
+                            className="icon-btn"
+                            title="重连当前 SSH 会话"
+                            onClick={handleReconnectActiveSsh}
+                          >
+                            <IconRefresh size={13} />
+                          </button>
+                        </div>
+                      </div>
+                      {!activeSsh.sftpReady && (
+                        <div className="follow-status">{activeSsh.sftpStatusNote}</div>
                       )}
                     </div>
 
@@ -1809,8 +2515,8 @@ export function App() {
                       <>
                         <div className="panel-toolbar">
                           <button
-                            className="tb-btn"
-                            title="Up"
+                            className="tb-icon-btn"
+                            title="上级目录"
                             onClick={() =>
                               void loadSftpDir(
                                 activeStats.backendPaneId,
@@ -1820,10 +2526,11 @@ export function App() {
                               )
                             }
                           >
-                            ↑
+                            <IconUp size={13} />
                           </button>
                           <input
                             className="input-sm"
+                            style={{ fontFamily: '"SF Mono", Menlo, monospace', fontSize: 11.5 }}
                             value={activeSftpState.pathInput}
                             onChange={(e) => {
                               const val = e.target.value;
@@ -1844,8 +2551,8 @@ export function App() {
                             }}
                           />
                           <button
-                            className="tb-btn"
-                            title="Refresh"
+                            className="tb-icon-btn"
+                            title="刷新目录"
                             onClick={() =>
                               void loadSftpDir(
                                 activeStats.backendPaneId,
@@ -1854,44 +2561,58 @@ export function App() {
                               )
                             }
                           >
-                            ↻
+                            <IconRefresh size={13} />
                           </button>
                         </div>
 
-                        <div className="panel-toolbar">
-                          <button className="tb-btn btn-primary" onClick={() => void handleUploadFile()}>
-                            Upload
-                          </button>
-                          <button
-                            className="tb-btn"
-                            title="Create remote directory"
-                            onClick={() =>
-                              setSftpAction({
-                                kind: "mkdir",
-                                paneId: activeStats.backendPaneId,
-                                epoch: activeStats.epoch,
-                                remoteDir: activeSftpState.path,
-                                host: activeSsh.host,
-                                value: "",
-                              })
-                            }
-                          >
-                            + Folder
-                          </button>
-                          {(transfersByPane[activeStats.backendPaneId]?.length ?? 0) > 1 && (
+                        <div className="panel-toolbar" style={{ justifyContent: "space-between" }}>
+                          <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                            <button
+                              className="tb-btn btn-primary"
+                              onClick={() => void handleUploadFile()}
+                            >
+                              <IconUpload size={12} />
+                              <span>上传</span>
+                            </button>
                             <button
                               className="tb-btn"
+                              title="新建远端文件夹"
                               onClick={() =>
-                                void invoke("sftp_cancel", {
+                                setSftpAction({
+                                  kind: "mkdir",
                                   paneId: activeStats.backendPaneId,
-                                  transferId: null,
+                                  epoch: activeStats.epoch,
+                                  remoteDir: activeSftpState.path,
+                                  host: activeSsh.host,
+                                  value: "",
                                 })
                               }
                             >
-                              Cancel All
+                              + 文件夹
                             </button>
-                          )}
+                          </div>
+                          <button
+                            className={`sftp-pill-btn ${showHiddenFiles ? "on" : ""}`}
+                            title="显示 / 隐藏点文件 (.*)"
+                            onClick={() => setShowHiddenFiles((v) => !v)}
+                            style={{ fontFamily: '"SF Mono", Menlo, monospace' }}
+                          >
+                            .*
+                          </button>
                         </div>
+                        {(transfersByPane[activeStats.backendPaneId]?.length ?? 0) > 1 && (
+                          <button
+                            className="tb-btn"
+                            onClick={() =>
+                              void invoke("sftp_cancel", {
+                                paneId: activeStats.backendPaneId,
+                                transferId: null,
+                              })
+                            }
+                          >
+                            Cancel All
+                          </button>
+                        )}
 
                         {(transfersByPane[activeStats.backendPaneId] ?? []).map((tx) => (
                           <div
@@ -1958,14 +2679,30 @@ export function App() {
                             </div>
                           ))}
                         {activeSftpState.error && (
-                          <div className="error-box">{activeSftpState.error}</div>
+                          <div className="error-box">
+                            <span>{formatCleanError(activeSftpState.error)}</span>
+                            <button
+                              className="icon-btn"
+                              onClick={() =>
+                                updateSftpState(activeSftpKey, (prev) => ({ ...prev, error: null }))
+                              }
+                            >
+                              <IconClose size={11} />
+                            </button>
+                          </div>
                         )}
 
                         <div className="list-scroll">
                           {activeSftpState.loading ? (
                             <div className="empty-hint">Loading directory...</div>
+                          ) : visibleSftpEntries.length === 0 ? (
+                            <div className="empty-hint">
+                              {activeSftpState.entries.length > 0
+                                ? "仅含隐藏文件（点击右上角 .* 显示）"
+                                : "空目录"}
+                            </div>
                           ) : (
-                            activeSftpState.entries.map((entry) => (
+                            visibleSftpEntries.map((entry) => (
                               <div key={entry.entry_id} className="file-row">
                                 <button
                                   className="file-main"
@@ -1983,65 +2720,73 @@ export function App() {
                                     }
                                   }}
                                 >
-                                  <span>{entry.kind === "dir" ? "📁" : "📄"}</span>
-                                  <span className="file-name">{entry.display_name}</span>
+                                  {entry.kind === "dir" ? (
+                                    <IconFolder size={14} className="file-icon-dir" />
+                                  ) : (
+                                    <IconFile size={14} className="file-icon-file" />
+                                  )}
+                                  <span className="file-name" title={entry.display_name}>
+                                    {entry.display_name}
+                                  </span>
                                   <span className="file-size">
                                     {entry.kind === "dir" ? "" : formatBytes(entry.size)}
                                   </span>
                                 </button>
-                                {entry.kind !== "dir" && (
-                                  <>
-                                    {settings.remoteEditExplicitOverwrite && (
+                                <div className="hover-actions">
+                                  {entry.kind !== "dir" && (
+                                    <>
+                                      {settings.remoteEditExplicitOverwrite && (
+                                        <button
+                                          className="icon-btn"
+                                          title="本地编辑并原子回传 (M5)"
+                                          onClick={() => void handleOpenForEdit(entry)}
+                                        >
+                                          <IconEdit size={12} />
+                                        </button>
+                                      )}
                                       <button
                                         className="icon-btn"
-                                        title="Edit in Local Editor (M5 Atomic Save Back)"
-                                        onClick={() => void handleOpenForEdit(entry)}
+                                        title="下载"
+                                        onClick={() => void handleDownloadEntry(entry)}
                                       >
-                                        📝
+                                        <IconDownload size={12} />
                                       </button>
-                                    )}
-                                    <button
-                                      className="icon-btn"
-                                      title="Download"
-                                      onClick={() => void handleDownloadEntry(entry)}
-                                    >
-                                      ⬇
-                                    </button>
-                                  </>
-                                )}
-                                <button
-                                  className="icon-btn"
-                                  title="Rename"
-                                  onClick={() =>
-                                    setSftpAction({
-                                      kind: "rename",
-                                      paneId: activeStats.backendPaneId,
-                                      epoch: activeStats.epoch,
-                                      remoteDir: activeSftpState.path,
-                                      host: activeSsh.host,
-                                      entry,
-                                      value: entry.display_name,
-                                    })
-                                  }
-                                >
-                                  ✎
-                                </button>
-                                <button
-                                  className="icon-btn"
-                                  title="Delete"
-                                  onClick={() =>
-                                    setSftpAction({
-                                      kind: "delete",
-                                      paneId: activeStats.backendPaneId,
-                                      epoch: activeStats.epoch,
-                                      remoteDir: activeSftpState.path,
-                                      host: activeSsh.host,
-                                      entry,
-                                    })
-                                  }
-                                >
-                                  ×
-                                </button>
+                                    </>
+                                  )}
+                                  <button
+                                    className="icon-btn"
+                                    title="重命名"
+                                    onClick={() =>
+                                      setSftpAction({
+                                        kind: "rename",
+                                        paneId: activeStats.backendPaneId,
+                                        epoch: activeStats.epoch,
+                                        remoteDir: activeSftpState.path,
+                                        host: activeSsh.host,
+                                        entry,
+                                        value: entry.display_name,
+                                      })
+                                    }
+                                  >
+                                    <IconEdit size={12} />
+                                  </button>
+                                  <button
+                                    className="icon-btn danger"
+                                    title="删除"
+                                    onClick={() =>
+                                      setSftpAction({
+                                        kind: "delete",
+                                        paneId: activeStats.backendPaneId,
+                                        epoch: activeStats.epoch,
+                                        remoteDir: activeSftpState.path,
+                                        host: activeSsh.host,
+                                        entry,
+                                      })
+                                    }
+                                  >
+                                    <IconTrash size={12} />
+                                  </button>
+                                </div>
                               </div>
                             ))
                           )}
@@ -2051,12 +2796,18 @@ export function App() {
                   </>
                 ) : (
                   <div className="empty-hint">
-                    Select or connect an SSH tab to automatically link its SFTP file browser.
+                    切换到任意 SSH 会话标签即可自动联动 SFTP 文件浏览。
                   </div>
                 )}
               </div>
             )}
           </aside>
+          <div
+            className={`sidebar-resizer ${sidebarDragging ? "dragging" : ""}`}
+            title="拖拽调节侧边栏宽度"
+            onMouseDown={handleSidebarResizeStart}
+          />
+          </>
         )}
 
         <main className="terminal-stage">
@@ -2124,6 +2875,7 @@ export function App() {
                   activePaneId={tab.activePaneId}
                   visible={isTabVisible}
                   showHeaders={showHeaders}
+                  broadcastActive={showHeaders && Boolean(broadcastByTab[tab.id])}
                   controller={controller}
                   onFocus={(pid) => {
                     setTabs((prev) =>
@@ -2144,7 +2896,178 @@ export function App() {
             );
           })}
         </main>
+
+        <HistoryDrawer
+          open={historyDrawerOpen}
+          sessionKey={activeSessionKey}
+          history={historyEntries}
+          snippets={snippets}
+          onClose={() => setHistoryDrawerOpen(false)}
+          onFillCommand={handleFillCommand}
+          onRunCommand={handleRunCommand}
+          onPinToSnippet={handlePinToSnippet}
+          onAddSnippet={handleAddSnippet}
+          onDeleteSnippet={handleDeleteSnippet}
+          onClearHistory={handleClearHistory}
+        />
       </div>
+
+      {/* Bottom Minimal Status Bar (24px) + Remote Resource Monitor */}
+      <footer className="status-bar">
+        <div className="status-group">
+          <span className="status-identity">
+            <span
+              className={`tab-dot ${
+                activeStats?.error ? "err" : activeStats?.kind === "ssh" ? "ssh" : ""
+              }`}
+            />
+            <span>
+              {activeSsh
+                ? `${activeSsh.username}@${activeSsh.host}:${activeSsh.port}`
+                : activeTab?.title || "Local zsh"}
+            </span>
+          </span>
+          {activeTabBroadcast && (
+            <button
+              className="status-pill broadcast"
+              style={{ border: "none", cursor: "pointer" }}
+              onClick={toggleActiveTabBroadcast}
+              title="点击关闭多窗格同步输入 (⇧⌘I)"
+            >
+              同步输入中 ({activeTabPaneCount} 窗格)
+            </button>
+          )}
+        </div>
+
+        {settings.showResourceMonitor && resourceView && resourceView.supported && (
+          <button
+            className="status-btn"
+            title="点击展开远程主机 CPU / 内存 / 磁盘 / 网络详情"
+            onClick={() => setResourcePopoverOpen((v) => !v)}
+          >
+            <span>CPU {resourceView.cpuPct !== null ? `${resourceView.cpuPct}%` : "…"}</span>
+            <span>
+              MEM {resourceView.memUsedGb.toFixed(1)}/{resourceView.memTotalGb.toFixed(0)}G
+            </span>
+            <span>
+              ↓{formatRate(resourceView.rxKbps)} ↑{formatRate(resourceView.txKbps)}
+            </span>
+          </button>
+        )}
+
+        <div className="status-group" style={{ flexShrink: 0 }}>
+          {activeSsh && (
+            <button
+              className="status-btn"
+              title="管理当前 SSH 会话的本地端口转发 (-L)"
+              onClick={() => {
+                setTunnelError(null);
+                void refreshActiveTunnels();
+                setTunnelsOpen(true);
+              }}
+            >
+              Tunnels{activeTunnels.length > 0 ? ` (${activeTunnels.length})` : ""}
+            </button>
+          )}
+          {activeSsh?.sftpReady && activeSftpKey && (
+            <button
+              className="status-btn"
+              onClick={() => {
+                const next = !activeSftpState.follow;
+                updateSftpState(activeSftpKey, (prev) => ({
+                  ...prev,
+                  follow: next,
+                  followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
+                }));
+              }}
+            >
+              Follow: {activeSftpState.follow ? "ON" : "OFF"}
+            </button>
+          )}
+          <button
+            className="status-btn"
+            title="点击重置字号 (⌘0)"
+            onClick={() => adjustFontSize("reset")}
+          >
+            {settings.fontSize}px
+          </button>
+          {settings.optionAsMeta && <span className="status-pill">Opt=Meta</span>}
+          {activeRenderer === "webgl" && <span className="status-pill">WebGL</span>}
+        </div>
+
+        {resourcePopoverOpen && resourceView && resourceView.supported && (
+          <div className="resource-popover">
+            <div className="res-row-head" style={{ fontWeight: 600 }}>
+              <span>远程主机资源 · {activeSsh?.host}</span>
+              <button className="icon-btn" onClick={() => setResourcePopoverOpen(false)}>
+                <IconClose size={11} />
+              </button>
+            </div>
+            <div>
+              <div className="res-row-head">
+                <span>CPU</span>
+                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                  {resourceView.cpuPct !== null ? `${resourceView.cpuPct}%` : "采样中…"}
+                  {resourceView.load1m !== null ? ` · Load ${resourceView.load1m.toFixed(2)}` : ""}
+                </span>
+              </div>
+              <div className="res-bar-track">
+                <div
+                  className="res-bar-fill"
+                  style={{
+                    width: `${resourceView.cpuPct ?? 0}%`,
+                    background: "var(--success)",
+                  }}
+                />
+              </div>
+            </div>
+            <div>
+              <div className="res-row-head">
+                <span>Memory</span>
+                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                  {resourceView.memUsedGb.toFixed(1)} / {resourceView.memTotalGb.toFixed(1)} GB (
+                  {resourceView.memPct}%)
+                </span>
+              </div>
+              <div className="res-bar-track">
+                <div
+                  className="res-bar-fill"
+                  style={{ width: `${resourceView.memPct}%`, background: "var(--accent)" }}
+                />
+              </div>
+            </div>
+            <div>
+              <div className="res-row-head">
+                <span>Disk ({resourceView.diskMount})</span>
+                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                  {resourceView.diskUsedGb.toFixed(0)} / {resourceView.diskTotalGb.toFixed(0)} GB (
+                  {resourceView.diskPct}%)
+                </span>
+              </div>
+              <div className="res-bar-track">
+                <div
+                  className="res-bar-fill"
+                  style={{ width: `${resourceView.diskPct}%`, background: "var(--broadcast)" }}
+                />
+              </div>
+            </div>
+            <div
+              className="res-row-head"
+              style={{
+                color: "var(--text-muted)",
+                fontSize: 10.5,
+                paddingTop: 4,
+                borderTop: "1px solid var(--border)",
+              }}
+            >
+              <span>
+                Net: ↓ {formatRate(resourceView.rxKbps)} · ↑ {formatRate(resourceView.txKbps)}
+              </span>
+              <span>4s 只读采样</span>
+            </div>
+          </div>
+        )}
+      </footer>
 
       {/* M4: Drag-and-drop explicit target overlay */}
       {dragHovering && activeSsh && (
@@ -2541,6 +3464,61 @@ export function App() {
               <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                 <input
                   type="checkbox"
+                  checked={settings.copyOnSelect}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, copyOnSelect: e.target.checked }))
+                  }
+                />
+                Copy on Select (MobaXterm 手感：选中即复制)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.rightClickPaste}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, rightClickPaste: e.target.checked }))
+                  }
+                />
+                Right-Click Paste (MobaXterm 手感：右键直接粘贴)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.logHighlight}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, logHighlight: e.target.checked }))
+                  }
+                />
+                Log Keyword Highlighting (自动弱着色 ERROR / WARN / FAILED)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={settings.showResourceMonitor}
+                  onChange={(e) =>
+                    setSettings((prev) => ({ ...prev, showResourceMonitor: e.target.checked }))
+                  }
+                />
+                Show Remote Server Resource Monitor (Linux CPU / MEM / Net)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={activeRenderer === "webgl"}
+                  onChange={(e) =>
+                    activePaneId && controller.toggleWebgl(activePaneId, e.target.checked)
+                  }
+                />
+                Enable WebGL GPU Renderer (Current Pane · Advanced)
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
                   checked={settings.remoteEditExplicitOverwrite}
                   onChange={(e) =>
                     setSettings((prev) => ({
@@ -2598,6 +3576,265 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Per-Profile Startup Command Editor Modal */}
+      {editingStartupProfile && (
+        <div className="modal-backdrop" onClick={() => setEditingStartupProfile(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>登录后自动执行命令 (Startup Command)</h3>
+            <p>
+              为 <strong>{editingStartupProfile.profile.name}</strong> 设置连接成功后自动发送的命令（例如{" "}
+              <code>wsl</code> 或 <code>cd /workspace &amp;&amp; bash</code>；留空则禁用）。
+            </p>
+            <input
+              className="input-sm"
+              autoFocus
+              placeholder="例如：wsl"
+              value={editingStartupProfile.value}
+              onChange={(e) =>
+                setEditingStartupProfile((prev) =>
+                  prev ? { ...prev, value: e.target.value } : null
+                )
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  const id = editingStartupProfile.profile.id;
+                  const val = editingStartupProfile.value.trim();
+                  setStartupCommands((prev) => {
+                    const next = { ...prev };
+                    if (val) next[id] = val;
+                    else delete next[id];
+                    saveStartupCommands(next);
+                    return next;
+                  });
+                  setEditingStartupProfile(null);
+                }
+              }}
+            />
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setEditingStartupProfile(null)}>
+                取消
+              </button>
+              <button
+                className="tb-btn btn-primary"
+                onClick={() => {
+                  const id = editingStartupProfile.profile.id;
+                  const val = editingStartupProfile.value.trim();
+                  setStartupCommands((prev) => {
+                    const next = { ...prev };
+                    if (val) next[id] = val;
+                    else delete next[id];
+                    saveStartupCommands(next);
+                    return next;
+                  });
+                  setEditingStartupProfile(null);
+                }}
+              >
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Safe Session Profile Delete Confirmation Modal */}
+      {pendingDeleteProfile && (
+        <div className="modal-backdrop">
+          <div className="modal-card">
+            <h3>删除 SSH 会话配置</h3>
+            <p>
+              确定要删除 <strong>{pendingDeleteProfile.name}</strong>（
+              {pendingDeleteProfile.username}@{pendingDeleteProfile.host}:
+              {pendingDeleteProfile.port}）吗？此操作仅删除本地保存的配置。
+            </p>
+            <div className="modal-actions">
+              <button className="tb-btn" onClick={() => setPendingDeleteProfile(null)}>
+                取消
+              </button>
+              <button
+                className="tb-btn btn-danger"
+                onClick={async () => {
+                  const id = pendingDeleteProfile.id;
+                  setPendingDeleteProfile(null);
+                  await invoke("delete_profile", { id });
+                  await reloadProfiles();
+                }}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Visual SSH Local Port Forwarding (-L Tunneling) Modal */}
+      {tunnelsOpen && (
+        <div className="modal-backdrop" onClick={() => setTunnelsOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>SSH 端口转发 (-L Local Tunneling)</h3>
+            {activeStats?.kind === "ssh" && activeSsh && activeStats.backendPaneId > 0 ? (
+              <>
+                <p>
+                  当前隧道绑定会话：<strong>{activeSsh.username}@{activeSsh.host}:{activeSsh.port}</strong>
+                  （仅监听本机 <code>127.0.0.1</code>，关闭会话自动回收）
+                </p>
+                <div className="form-row">
+                  <input
+                    className="input-sm port-input"
+                    placeholder="本地端口"
+                    value={tunnelLocalPort}
+                    onChange={(e) => setTunnelLocalPort(e.target.value)}
+                  />
+                  <input
+                    className="input-sm"
+                    placeholder="远端目标主机 (127.0.0.1)"
+                    value={tunnelRemoteHost}
+                    onChange={(e) => setTunnelRemoteHost(e.target.value)}
+                  />
+                  <input
+                    className="input-sm port-input"
+                    placeholder="远端端口"
+                    value={tunnelRemotePort}
+                    onChange={(e) => setTunnelRemotePort(e.target.value)}
+                  />
+                  <button
+                    className="tb-btn btn-primary"
+                    onClick={async () => {
+                      setTunnelError(null);
+                      const lp = Number(tunnelLocalPort);
+                      const rp = Number(tunnelRemotePort);
+                      if (!Number.isInteger(lp) || lp < 1 || lp > 65535) {
+                        setTunnelError("本地端口需为 1–65535");
+                        return;
+                      }
+                      if (!Number.isInteger(rp) || rp < 1 || rp > 65535) {
+                        setTunnelError("远端端口需为 1–65535");
+                        return;
+                      }
+                      try {
+                        await invoke("ssh_start_local_forward", {
+                          paneId: activeStats.backendPaneId,
+                          epoch: activeStats.epoch,
+                          localPort: lp,
+                          remoteHost: tunnelRemoteHost.trim() || "127.0.0.1",
+                          remotePort: rp,
+                        });
+                        await refreshActiveTunnels();
+                      } catch (err) {
+                        setTunnelError(String(err));
+                      }
+                    }}
+                  >
+                    启动
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {[
+                    { label: "Jupyter 8888", p: "8888" },
+                    { label: "TensorBoard 6006", p: "6006" },
+                    { label: "Web 8080", p: "8080" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.p}
+                      className="sftp-pill-btn"
+                      onClick={() => {
+                        setTunnelLocalPort(preset.p);
+                        setTunnelRemoteHost("127.0.0.1");
+                        setTunnelRemotePort(preset.p);
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                {tunnelError && <div className="error-box">{tunnelError}</div>}
+                <div className="tunnel-list">
+                  {activeTunnels.length === 0 ? (
+                    <div className="empty-hint" style={{ padding: "8px 2px" }}>
+                      当前会话暂无活跃端口转发。
+                    </div>
+                  ) : (
+                    activeTunnels.map((t) => (
+                      <div key={t.forward_id} className="tunnel-row">
+                        <span>
+                          {t.bind_addr}:{t.local_port} → {t.remote_host}:{t.remote_port}
+                        </span>
+                        <div style={{ display: "flex", gap: 4 }}>
+                          <button
+                            className="tb-btn"
+                            onClick={() =>
+                              void invoke("open_external_url", {
+                                url: `http://${t.bind_addr}:${t.local_port}`,
+                              }).catch(() => {})
+                            }
+                          >
+                            打开
+                          </button>
+                          <button
+                            className="tb-btn btn-danger"
+                            onClick={async () => {
+                              await invoke("ssh_stop_local_forward", {
+                                paneId: activeStats.backendPaneId,
+                                forwardId: t.forward_id,
+                              }).catch(() => {});
+                              await refreshActiveTunnels();
+                            }}
+                          >
+                            停止
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            ) : (
+              <p>请先切换到已连接的 SSH 会话标签，再配置端口转发。</p>
+            )}
+            <div className="modal-actions">
+              <button className="tb-btn btn-primary" onClick={() => setTunnelsOpen(false)}>
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* X11 Diagnostics Modal */}
+      {x11DiagOpen && (
+        <div className="modal-backdrop" onClick={() => setX11DiagOpen(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>X11 转发环境检测 (Linux GUI / EDA)</h3>
+            <p>{x11Probe ? x11Probe.note : "正在检测本地 XQuartz 环境…"}</p>
+            {x11Probe && (
+              <div className="fingerprint-box">
+                {`XQuartz Installed: ${x11Probe.xquartz_installed ? "Yes" : "No"}\nDISPLAY: ${
+                  x11Probe.display ?? "(not set)"
+                }\nReady: ${x11Probe.available ? "Yes" : "No"}`}
+              </div>
+            )}
+            <div className="modal-actions">
+              <button className="tb-btn btn-primary" onClick={() => setX11DiagOpen(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Command Palette (⌘K) */}
+      <CommandPalette
+        open={paletteOpen}
+        profiles={paletteProfiles}
+        actions={paletteActions}
+        snippets={snippets}
+        onClose={() => setPaletteOpen(false)}
+        onConnectProfile={(profileId, mode) => {
+          const p = profileById.get(profileId);
+          if (p) void triggerProfileConnect(p, mode);
+        }}
+        onRunSnippet={handleRunCommand}
+      />
 
       {/* Host Key Verification Modal (B01) */}
       {hostKeyPrompt && (

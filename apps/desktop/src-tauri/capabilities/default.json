@@ -40,6 +40,11 @@
     "allow-sftp-open-for-edit",
     "allow-sftp-save-edited",
     "allow-sftp-discard-edit",
-    "allow-sftp-cancel"
+    "allow-sftp-cancel",
+    "allow-ssh-sample-resources",
+    "allow-ssh-start-local-forward",
+    "allow-ssh-stop-local-forward",
+    "allow-ssh-list-local-forwards",
+    "allow-open-external-url"
   ]
 }

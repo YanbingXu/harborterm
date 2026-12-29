@@ -5,8 +5,8 @@ use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
 use harborterm_core::ssh_config::{parse_ssh_config_file, SshConfigImportReport};
 use harborterm_core::ssh_manager::{
     probe_local_x11, HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig,
-    KbdPromptSink, ProgressSink, RemoteEditHandle, SaveEditOutcome, SshManager, SshPaneConnected,
-    X11ProbeStatus,
+    KbdPromptSink, PortForwardInfo, ProgressSink, RemoteEditHandle, RemoteResourceSample,
+    SaveEditOutcome, SshManager, SshPaneConnected, X11ProbeStatus,
 };
 use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
 use serde::Serialize;
@@ -783,27 +783,80 @@ fn sftp_cancel(
     state.ssh.cancel_transfers(label, pane_id, transfer_id)
 }
 
-fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let new_tab = MenuItem::with_id(app, "new-tab", "New Local Tab", true, Some("CmdOrCtrl+T"))?;
-    let split_h = MenuItem::with_id(
-        app,
-        "split-horizontal",
-        "Split Horizontally",
-        true,
-        Some("CmdOrCtrl+D"),
-    )?;
-    let split_v = MenuItem::with_id(
-        app,
-        "split-vertical",
-        "Split Vertically",
-        true,
-        Some("CmdOrCtrl+Shift+D"),
-    )?;
-    let close_pane_item =
-        MenuItem::with_id(app, "close-pane", "Close Pane", true, Some("CmdOrCtrl+W"))?;
+#[tauri::command]
+async fn ssh_sample_resources(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    state: State<'_, AppState>,
+) -> Result<RemoteResourceSample, String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .sample_remote_resources(&label, pane_id, epoch)
+        .await
+}
 
+#[tauri::command]
+async fn ssh_start_local_forward(
+    window: WebviewWindow,
+    pane_id: u32,
+    epoch: u64,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+    state: State<'_, AppState>,
+) -> Result<PortForwardInfo, String> {
+    let label = verify_main_window(&window)?.to_string();
+    state
+        .ssh
+        .start_local_forward(&label, pane_id, epoch, local_port, remote_host, remote_port)
+        .await
+}
+
+#[tauri::command]
+fn ssh_stop_local_forward(
+    window: WebviewWindow,
+    pane_id: u32,
+    forward_id: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = verify_main_window(&window)?;
+    state.ssh.stop_local_forward(label, pane_id, forward_id)
+}
+
+#[tauri::command]
+fn ssh_list_local_forwards(
+    window: WebviewWindow,
+    pane_id: u32,
+    state: State<'_, AppState>,
+) -> Result<Vec<PortForwardInfo>, String> {
+    let label = verify_main_window(&window)?;
+    state.ssh.list_local_forwards(label, pane_id)
+}
+
+/// Strictly validated external HTTP/HTTPS URL opener (no arbitrary shell or file execution).
+#[tauri::command]
+fn open_external_url(window: WebviewWindow, url: String) -> Result<(), String> {
+    verify_main_window(&window)?;
+    let trimmed = url.trim();
+    if trimmed.len() > 2048
+        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("INVALID_EXTERNAL_URL".into());
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg("--")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("failed to open URL: {e}"))?;
+    Ok(())
+}
+
+fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let settings_item =
-        MenuItem::with_id(app, "open-settings", "Settings...", true, Some("CmdOrCtrl+,"))?;
+        MenuItem::with_id(app, "open-settings", "偏好设置…", true, Some("CmdOrCtrl+,"))?;
 
     let app_menu = Submenu::with_items(
         app,
@@ -821,12 +874,25 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
         ],
     )?;
 
-    let shell_menu = Submenu::with_items(
+    // 会话 (Session)
+    let new_tab = MenuItem::with_id(app, "new-tab", "新建本地终端", true, Some("CmdOrCtrl+T"))?;
+    let new_ssh = MenuItem::with_id(app, "new-ssh", "新建 SSH 会话…", true, Some("CmdOrCtrl+Shift+N"))?;
+    let import_ssh = MenuItem::with_id(app, "import-ssh-config", "导入 ~/.ssh/config", true, None::<&str>)?;
+    let reconnect_ssh = MenuItem::with_id(app, "reconnect-ssh", "重连当前 SSH", true, None::<&str>)?;
+    let split_h = MenuItem::with_id(app, "split-horizontal", "左右分屏", true, Some("CmdOrCtrl+D"))?;
+    let split_v = MenuItem::with_id(app, "split-vertical", "上下分屏", true, Some("CmdOrCtrl+Shift+D"))?;
+    let close_pane_item = MenuItem::with_id(app, "close-pane", "关闭当前窗格 / 标签", true, Some("CmdOrCtrl+W"))?;
+
+    let session_menu = Submenu::with_items(
         app,
-        "Shell",
+        "会话",
         true,
         &[
             &new_tab,
+            &new_ssh,
+            &import_ssh,
+            &PredefinedMenuItem::separator(app)?,
+            &reconnect_ssh,
             &PredefinedMenuItem::separator(app)?,
             &split_h,
             &split_v,
@@ -835,33 +901,117 @@ fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> 
         ],
     )?;
 
-    let find_item = MenuItem::with_id(app, "find-terminal", "Find...", true, Some("CmdOrCtrl+F"))?;
-
+    // 编辑 (Edit)
+    let clear_terminal = MenuItem::with_id(app, "clear-terminal", "清空终端屏幕", true, None::<&str>)?;
     let edit_menu = Submenu::with_items(
         app,
-        "Edit",
+        "编辑",
         true,
         &[
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,
-            &find_item,
+            &clear_terminal,
         ],
     )?;
 
-    let zoom_in = MenuItem::with_id(app, "zoom-in", "Zoom In", true, Some("CmdOrCtrl+="))?;
-    let zoom_out = MenuItem::with_id(app, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
-    let zoom_reset = MenuItem::with_id(app, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?;
-
-    let view_menu = Submenu::with_items(
+    // 搜索 (Search)
+    let find_item = MenuItem::with_id(app, "find-terminal", "在终端中查找…", true, Some("CmdOrCtrl+F"))?;
+    let cmd_palette = MenuItem::with_id(app, "command-palette", "全局命令面板 / 快速连会话…", true, Some("CmdOrCtrl+K"))?;
+    let search_history = MenuItem::with_id(app, "toggle-history", "历史命令与常用片段", true, Some("CmdOrCtrl+Shift+H"))?;
+    let search_menu = Submenu::with_items(
         app,
-        "View",
+        "搜索",
         true,
-        &[&zoom_in, &zoom_out, &zoom_reset],
+        &[&cmd_palette, &find_item, &search_history],
     )?;
 
-    Menu::with_items(app, &[&app_menu, &shell_menu, &edit_menu, &view_menu])
+    // 转到 (Go)
+    let prev_tab = MenuItem::with_id(app, "prev-tab", "上一个标签页", true, Some("CmdOrCtrl+Shift+["))?;
+    let next_tab = MenuItem::with_id(app, "next-tab", "下一个标签页", true, Some("CmdOrCtrl+Shift+]"))?;
+    let focus_sftp = MenuItem::with_id(app, "focus-sftp", "切换到 SFTP 文件栏", true, None::<&str>)?;
+    let focus_sessions = MenuItem::with_id(app, "focus-sessions", "切换到会话列表", true, None::<&str>)?;
+    let go_menu = Submenu::with_items(
+        app,
+        "转到",
+        true,
+        &[
+            &prev_tab,
+            &next_tab,
+            &PredefinedMenuItem::separator(app)?,
+            &focus_sessions,
+            &focus_sftp,
+        ],
+    )?;
+
+    // 查看 (View)
+    let toggle_sidebar = MenuItem::with_id(app, "toggle-sidebar", "显示 / 隐藏左侧边栏", true, Some("CmdOrCtrl+\\"))?;
+    let toggle_history_view = MenuItem::with_id(app, "toggle-history", "显示 / 隐藏历史命令抽屉", true, None::<&str>)?;
+    let toggle_resources = MenuItem::with_id(app, "toggle-resources", "显示 / 隐藏底部资源监控", true, None::<&str>)?;
+    let zoom_in = MenuItem::with_id(app, "zoom-in", "放大字号", true, Some("CmdOrCtrl+="))?;
+    let zoom_out = MenuItem::with_id(app, "zoom-out", "缩小字号", true, Some("CmdOrCtrl+-"))?;
+    let zoom_reset = MenuItem::with_id(app, "zoom-reset", "重置字号", true, Some("CmdOrCtrl+0"))?;
+    let view_menu = Submenu::with_items(
+        app,
+        "查看",
+        true,
+        &[
+            &toggle_sidebar,
+            &toggle_history_view,
+            &toggle_resources,
+            &PredefinedMenuItem::separator(app)?,
+            &zoom_in,
+            &zoom_out,
+            &zoom_reset,
+        ],
+    )?;
+
+    // 工具 (Tools)
+    let toggle_broadcast = MenuItem::with_id(app, "toggle-broadcast", "多窗格同步输入 (Multi-Exec)", true, Some("CmdOrCtrl+Shift+I"))?;
+    let port_forwards = MenuItem::with_id(app, "open-tunnels", "SSH 端口转发 (Tunneling)…", true, None::<&str>)?;
+    let x11_diag = MenuItem::with_id(app, "x11-diagnostics", "X11 转发环境检测", true, None::<&str>)?;
+    let tools_menu = Submenu::with_items(
+        app,
+        "工具",
+        true,
+        &[
+            &toggle_broadcast,
+            &port_forwards,
+            &PredefinedMenuItem::separator(app)?,
+            &x11_diag,
+        ],
+    )?;
+
+    // 窗口 (Window)
+    let window_menu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    // 帮助 (Help)
+    let shortcuts_help = MenuItem::with_id(app, "open-settings", "快捷键与偏好设置", true, None::<&str>)?;
+    let help_menu = Submenu::with_items(app, "帮助", true, &[&shortcuts_help])?;
+
+    Menu::with_items(
+        app,
+        &[
+            &app_menu,
+            &session_menu,
+            &edit_menu,
+            &search_menu,
+            &go_menu,
+            &view_menu,
+            &tools_menu,
+            &window_menu,
+            &help_menu,
+        ],
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -970,6 +1120,11 @@ pub fn run() {
             sftp_save_edited,
             sftp_discard_edit,
             sftp_cancel,
+            ssh_sample_resources,
+            ssh_start_local_forward,
+            ssh_stop_local_forward,
+            ssh_list_local_forwards,
+            open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HarborTerm");

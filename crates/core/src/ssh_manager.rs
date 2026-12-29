@@ -51,6 +51,64 @@ pub struct JumpHopConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PortForwardInfo {
+    pub forward_id: u64,
+    pub bind_addr: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+struct ActivePortForward {
+    info: PortForwardInfo,
+    cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteResourceSample {
+    pub supported: bool,
+    pub cpu_total_ticks: u64,
+    pub cpu_idle_ticks: u64,
+    pub load_1m: Option<f32>,
+    pub mem_total_kb: u64,
+    pub mem_used_kb: u64,
+    pub disk_mount: String,
+    pub disk_total_kb: u64,
+    pub disk_used_kb: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+    pub sampled_at_ms: u64,
+}
+
+impl RemoteResourceSample {
+    fn unsupported(sampled_at_ms: u64) -> Self {
+        Self {
+            supported: false,
+            cpu_total_ticks: 0,
+            cpu_idle_ticks: 0,
+            load_1m: None,
+            mem_total_kb: 0,
+            mem_used_kb: 0,
+            disk_mount: String::new(),
+            disk_total_kb: 0,
+            disk_used_kb: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            sampled_at_ms,
+        }
+    }
+}
+
+/// Hardcoded, strictly read-only Linux `/proc` + `df` probe (zero user input).
+const LINUX_RESOURCE_PROBE_CMD: &str = "LC_ALL=C sh -c 'if [ -r /proc/stat ] && [ -r /proc/meminfo ]; then \
+echo \"---CPU---\"; head -n 1 /proc/stat; \
+echo \"---LOAD---\"; cat /proc/loadavg 2>/dev/null || true; \
+echo \"---MEM---\"; awk \"/^(MemTotal|MemAvailable|MemFree|Buffers|Cached):/{print \\$1,\\$2}\" /proc/meminfo; \
+echo \"---DISK---\"; df -Pk / 2>/dev/null | tail -n 1 || true; \
+echo \"---NET---\"; awk -F\"[: ]+\" \"NR>2 && \\$2!=\\\"lo\\\" && \\$2!=\\\"\\\"{rx+=\\$3;tx+=\\$11} END{printf \\\"%.0f %.0f\\n\\\",rx+0,tx+0}\" /proc/net/dev 2>/dev/null || true; \
+fi'";
+
+#[derive(Debug, Clone, Serialize)]
 pub struct X11ProbeStatus {
     pub available: bool,
     pub xquartz_installed: bool,
@@ -301,6 +359,8 @@ struct SshPaneSession {
     next_entry_id: AtomicU64,
     edits: Mutex<HashMap<u64, RemoteEditSession>>,
     next_edit_id: AtomicU64,
+    forwards: Mutex<HashMap<u64, ActivePortForward>>,
+    next_forward_id: AtomicU64,
 }
 
 const MAX_ENTRY_SNAPSHOTS: usize = 4;
@@ -562,6 +622,8 @@ impl SshManager {
             next_entry_id: AtomicU64::new(1),
             edits: Mutex::new(HashMap::new()),
             next_edit_id: AtomicU64::new(1),
+            forwards: Mutex::new(HashMap::new()),
+            next_forward_id: AtomicU64::new(1),
         });
 
         self.panes
@@ -1259,6 +1321,16 @@ impl SshManager {
             for t in tokens {
                 t.cancel();
             }
+            let fwd_tokens: Vec<CancellationToken> = pane
+                .forwards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, f)| f.cancel)
+                .collect();
+            for t in fwd_tokens {
+                t.cancel();
+            }
             pane.cancel.cancel();
             {
                 let mut st = pane.flow.lock().unwrap_or_else(|e| e.into_inner());
@@ -1296,6 +1368,173 @@ impl SshManager {
                 }
             }
         }
+    }
+
+    /// Start a local loopback SSH port forward (`-L 127.0.0.1:<local_port>:<remote_host>:<remote_port>`).
+    /// Always binds strictly to `127.0.0.1` for security and cancels deterministically on stop or pane close.
+    pub async fn start_local_forward(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardInfo, String> {
+        let host = remote_host.trim().to_string();
+        if host.is_empty() || host.contains('\0') || host.chars().any(|c| c.is_whitespace()) {
+            return Err("invalid remote host".into());
+        }
+        if remote_port == 0 {
+            return Err("remote port must be 1..65535".into());
+        }
+        let pane = self.get_verified(window_label, pane_id, epoch, None)?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+            .await
+            .map_err(|e| format!("failed to bind 127.0.0.1:{local_port}: {e}"))?;
+        let bound_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(local_port);
+
+        let forward_id = pane.next_forward_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = pane.cancel.child_token();
+        let info = PortForwardInfo {
+            forward_id,
+            bind_addr: "127.0.0.1".into(),
+            local_port: bound_port,
+            remote_host: host.clone(),
+            remote_port,
+        };
+        pane.forwards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                forward_id,
+                ActivePortForward {
+                    info: info.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+
+        let session = pane.session.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let (mut local_stream, peer_addr) = match accepted {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let _ = local_stream.set_nodelay(true);
+                let sess = session.clone();
+                let rhost = host.clone();
+                let conn_cancel = cancel.child_token();
+                tokio::spawn(async move {
+                    let remote = tokio::select! {
+                        _ = conn_cancel.cancelled() => return,
+                        r = sess.open_direct_tcpip(&rhost, remote_port, peer_addr) => r,
+                    };
+                    if let Ok(mut remote_stream) = remote {
+                        let _ = tokio::select! {
+                            _ = conn_cancel.cancelled() => Ok((0, 0)),
+                            res = tokio::io::copy_bidirectional(&mut local_stream, &mut remote_stream) => res,
+                        };
+                    }
+                });
+            }
+        });
+
+        Ok(info)
+    }
+
+    pub fn stop_local_forward(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        forward_id: u64,
+    ) -> Result<(), String> {
+        let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let pane = panes
+            .get(&pane_id)
+            .ok_or_else(|| format!("ssh pane {pane_id} not found"))?;
+        if pane.window_label != window_label {
+            return Err("UNAUTHORIZED_WINDOW_ACCESS".into());
+        }
+        if let Some(fwd) = pane
+            .forwards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&forward_id)
+        {
+            fwd.cancel.cancel();
+        }
+        Ok(())
+    }
+
+    pub fn list_local_forwards(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+    ) -> Result<Vec<PortForwardInfo>, String> {
+        let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+        let pane = panes
+            .get(&pane_id)
+            .ok_or_else(|| format!("ssh pane {pane_id} not found"))?;
+        if pane.window_label != window_label {
+            return Err("UNAUTHORIZED_WINDOW_ACCESS".into());
+        }
+        let mut list: Vec<PortForwardInfo> = pane
+            .forwards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|f| f.info.clone())
+            .collect();
+        list.sort_by_key(|f| f.forward_id);
+        Ok(list)
+    }
+
+    /// Read-only remote host resource probe on an independent SSH exec channel.
+    /// Never blocks or interferes with the interactive shell PTY; gracefully returns
+    /// `supported: false` on non-Linux hosts or if exec is disallowed.
+    pub async fn sample_remote_resources(
+        &self,
+        window_label: &str,
+        pane_id: u32,
+        epoch: u64,
+    ) -> Result<RemoteResourceSample, String> {
+        let sampled_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let session = {
+            let guard = self.panes.lock().unwrap_or_else(|e| e.into_inner());
+            let pane = guard
+                .get(&pane_id)
+                .ok_or_else(|| format!("unknown ssh pane {pane_id}"))?;
+            if pane.window_label != window_label {
+                return Err("UNAUTHORIZED_WINDOW_ACCESS".into());
+            }
+            if pane.epoch != epoch {
+                return Ok(RemoteResourceSample::unsupported(sampled_at_ms));
+            }
+            pane.session.clone()
+        };
+
+        let out = match tokio::time::timeout(
+            Duration::from_secs(3),
+            session.exec(LINUX_RESOURCE_PROBE_CMD),
+        )
+        .await
+        {
+            Ok(Ok(o)) => o,
+            _ => return Ok(RemoteResourceSample::unsupported(sampled_at_ms)),
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_linux_resource_output(&stdout, sampled_at_ms))
     }
 
     pub async fn close_all(&self) {
@@ -1359,9 +1598,130 @@ pub fn sanitize_trust_domain(host: &str, port: u16) -> String {
     format!("{readable}_{port}_{hash_hex}")
 }
 
+fn parse_linux_resource_output(stdout: &str, sampled_at_ms: u64) -> RemoteResourceSample {
+    let mut section = "";
+    let mut cpu_total_ticks = 0u64;
+    let mut cpu_idle_ticks = 0u64;
+    let mut load_1m: Option<f32> = None;
+    let mut mem_total_kb = 0u64;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb = 0u64;
+    let mut mem_buffers_kb = 0u64;
+    let mut mem_cached_kb = 0u64;
+    let mut disk_mount = String::from("/");
+    let mut disk_total_kb = 0u64;
+    let mut disk_used_kb = 0u64;
+    let mut net_rx_bytes = 0u64;
+    let mut net_tx_bytes = 0u64;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "---CPU---" => {
+                section = "cpu";
+                continue;
+            }
+            "---LOAD---" => {
+                section = "load";
+                continue;
+            }
+            "---MEM---" => {
+                section = "mem";
+                continue;
+            }
+            "---DISK---" => {
+                section = "disk";
+                continue;
+            }
+            "---NET---" => {
+                section = "net";
+                continue;
+            }
+            _ => {}
+        }
+
+        match section {
+            "cpu" => {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("cpu") {
+                    let nums: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+                    if nums.len() >= 4 {
+                        cpu_total_ticks = nums.iter().copied().sum();
+                        cpu_idle_ticks = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
+                    }
+                }
+            }
+            "load" => {
+                if let Some(first) = line.split_whitespace().next() {
+                    load_1m = first.parse::<f32>().ok();
+                }
+            }
+            "mem" => {
+                let mut parts = line.split_whitespace();
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    if let Ok(val) = v.parse::<u64>() {
+                        match k {
+                            "MemTotal:" => mem_total_kb = val,
+                            "MemAvailable:" => mem_avail_kb = Some(val),
+                            "MemFree:" => mem_free_kb = val,
+                            "Buffers:" => mem_buffers_kb = val,
+                            "Cached:" => mem_cached_kb = val,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "disk" => {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 6 {
+                    if let (Ok(tot), Ok(used)) = (cols[1].parse::<u64>(), cols[2].parse::<u64>()) {
+                        disk_total_kb = tot;
+                        disk_used_kb = used;
+                        disk_mount = cols[5].to_string();
+                    }
+                }
+            }
+            "net" => {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 2 {
+                    net_rx_bytes = cols[0].parse::<u64>().unwrap_or(0);
+                    net_tx_bytes = cols[1].parse::<u64>().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if cpu_total_ticks == 0 || mem_total_kb == 0 {
+        return RemoteResourceSample::unsupported(sampled_at_ms);
+    }
+
+    let avail = mem_avail_kb
+        .unwrap_or_else(|| mem_free_kb.saturating_add(mem_buffers_kb).saturating_add(mem_cached_kb));
+    let mem_used_kb = mem_total_kb.saturating_sub(avail);
+
+    RemoteResourceSample {
+        supported: true,
+        cpu_total_ticks,
+        cpu_idle_ticks,
+        load_1m,
+        mem_total_kb,
+        mem_used_kb,
+        disk_mount,
+        disk_total_kb,
+        disk_used_kb,
+        net_rx_bytes,
+        net_tx_bytes,
+        sampled_at_ms,
+    }
+}
+
 #[cfg(test)]
 mod trust_domain_tests {
-    use super::sanitize_trust_domain;
+    use super::{parse_linux_resource_output, sanitize_trust_domain};
 
     #[test]
     fn trust_domain_encoding_is_collision_free() {
@@ -1377,6 +1737,34 @@ mod trust_domain_tests {
             sanitize_trust_domain("Bastion.Corp", 2222),
             sanitize_trust_domain("bastion.corp", 2222)
         );
+    }
+
+    #[test]
+    fn parses_linux_resource_probe_cleanly() {
+        let sample = "\
+---CPU---
+cpu  1000 100 300 8000 200 0 0 0
+---LOAD---
+0.85 0.70 0.60 2/412 12345
+---MEM---
+MemTotal: 65536000
+MemAvailable: 45536000
+---DISK---
+/dev/nvme0n1p1 104857600 41943040 62914560 40% /
+---NET---
+1048576 524288
+";
+        let parsed = parse_linux_resource_output(sample, 1234);
+        assert!(parsed.supported);
+        assert_eq!(parsed.cpu_total_ticks, 9600);
+        assert_eq!(parsed.cpu_idle_ticks, 8200);
+        assert_eq!(parsed.load_1m, Some(0.85));
+        assert_eq!(parsed.mem_total_kb, 65536000);
+        assert_eq!(parsed.mem_used_kb, 20000000);
+        assert_eq!(parsed.disk_total_kb, 104857600);
+        assert_eq!(parsed.disk_used_kb, 41943040);
+        assert_eq!(parsed.net_rx_bytes, 1048576);
+        assert_eq!(parsed.net_tx_bytes, 524288);
     }
 }
 

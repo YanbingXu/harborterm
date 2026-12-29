@@ -102,6 +102,7 @@ interface ManagedPane {
   webglAddon: WebglAddon | null;
   rendererMode: RendererMode;
   resizeObserver: ResizeObserver | null;
+  decoder: TextDecoder;
   receivedBytes: number;
   parsedBytes: number;
   ackCommittedBytes: number;
@@ -136,6 +137,29 @@ export function parseOsc7Uri(raw: string): { host: string; path: string } | null
   }
 }
 
+const ANSI_SPLIT_RE = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const LOG_ERROR_RE = /\b(ERROR|FATAL|FAILED|PANIC|CRITICAL)\b/g;
+const LOG_WARN_RE = /\b(WARN|WARNING)\b/g;
+const LINK_TOKEN_RE =
+  /(https?:\/\/[^\s"'<>)\]]+)|((?:^|[\s:'"(=])(\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]*))/g;
+
+function highlightPlainLogText(text: string): string {
+  const segments = text.split(ANSI_SPLIT_RE);
+  let changed = false;
+  for (let i = 0; i < segments.length; i += 2) {
+    const seg = segments[i];
+    if (!seg) continue;
+    const next = seg
+      .replace(LOG_ERROR_RE, "\x1b[1;31m$1\x1b[0m")
+      .replace(LOG_WARN_RE, "\x1b[33m$1\x1b[0m");
+    if (next !== seg) {
+      segments[i] = next;
+      changed = true;
+    }
+  }
+  return changed ? segments.join("") : text;
+}
+
 export class TerminalController {
   private panes = new Map<string, ManagedPane>();
   private appearance: TerminalAppearanceOptions = {
@@ -149,13 +173,48 @@ export class TerminalController {
   };
   private onStatsChange?: (uiPaneId: string, stats: PaneStats) => void;
   private onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void;
+  private onUserInput?: (uiPaneId: string, data: string) => void;
+  private onRightClickPaste?: (uiPaneId: string) => void;
+  private onLinkActivate?: (uiPaneId: string, kind: "url" | "path", value: string) => void;
+  private copyOnSelect = false;
+  private rightClickPaste = false;
+  private logHighlight = true;
 
   constructor(
     onStatsChange?: (uiPaneId: string, stats: PaneStats) => void,
-    onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void
+    onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void,
+    onUserInput?: (uiPaneId: string, data: string) => void,
+    onRightClickPaste?: (uiPaneId: string) => void,
+    onLinkActivate?: (uiPaneId: string, kind: "url" | "path", value: string) => void
   ) {
     this.onStatsChange = onStatsChange;
     this.onOsc7Cwd = onOsc7Cwd;
+    this.onUserInput = onUserInput;
+    this.onRightClickPaste = onRightClickPaste;
+    this.onLinkActivate = onLinkActivate;
+  }
+
+  setInteractionOptions(opts: {
+    copyOnSelect: boolean;
+    rightClickPaste: boolean;
+    logHighlight: boolean;
+  }): void {
+    this.copyOnSelect = opts.copyOnSelect;
+    this.rightClickPaste = opts.rightClickPaste;
+    this.logHighlight = opts.logHighlight;
+  }
+
+  clearTerminal(uiPaneId: string): void {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed) return;
+    pane.term.clear();
+    pane.term.focus();
+  }
+
+  sendRawInput(uiPaneId: string, data: string): void {
+    const pane = this.panes.get(uiPaneId);
+    if (!pane || pane.disposed || pane.backendPaneId === 0 || !data) return;
+    this.writeEncodedInput(pane, data);
   }
 
   applyAppearance(opts: TerminalAppearanceOptions): void {
@@ -267,6 +326,51 @@ export class TerminalController {
       return true;
     });
 
+    term.registerLinkProvider({
+      provideLinks: (bufferLineNumber, callback) => {
+        const line = term.buffer.active.getLine(bufferLineNumber - 1);
+        if (!line) {
+          callback(undefined);
+          return;
+        }
+        const text = line.translateToString(true);
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } };
+          text: string;
+          activate: (ev: MouseEvent, matchedText: string) => void;
+        }> = [];
+        LINK_TOKEN_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = LINK_TOKEN_RE.exec(text)) !== null) {
+          if (m[1]) {
+            const url = m[1].replace(/[.,;:!?]+$/, "");
+            const startX = m.index + 1;
+            const endX = startX + url.length - 1;
+            links.push({
+              range: { start: { x: startX, y: bufferLineNumber }, end: { x: endX, y: bufferLineNumber } },
+              text: url,
+              activate: (ev) => {
+                if (ev.metaKey) this.onLinkActivate?.(uiPaneId, "url", url);
+              },
+            });
+          } else if (m[3]) {
+            const pathStr = m[3];
+            const pathOffset = m[0].indexOf(pathStr);
+            const startX = m.index + pathOffset + 1;
+            const endX = startX + pathStr.length - 1;
+            links.push({
+              range: { start: { x: startX, y: bufferLineNumber }, end: { x: endX, y: bufferLineNumber } },
+              text: pathStr,
+              activate: (ev) => {
+                if (ev.metaKey) this.onLinkActivate?.(uiPaneId, "path", pathStr);
+              },
+            });
+          }
+        }
+        callback(links.length > 0 ? links : undefined);
+      },
+    });
+
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.isComposing || ev.keyCode === 229) return true;
       if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
@@ -277,9 +381,33 @@ export class TerminalController {
         }
         if (lower === "v") return false;
         if (
-          ["f", "t", "d", "w", "k", ",", "=", "+", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(
-            lower
-          )
+          [
+            "f",
+            "t",
+            "d",
+            "w",
+            "k",
+            "h",
+            "i",
+            "n",
+            "\\",
+            "[",
+            "]",
+            ",",
+            "=",
+            "+",
+            "-",
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+          ].includes(lower)
         ) {
           return false;
         }
@@ -299,6 +427,7 @@ export class TerminalController {
       webglAddon: null,
       rendererMode: "default",
       resizeObserver: null,
+      decoder: new TextDecoder("utf-8"),
       receivedBytes: 0,
       parsedBytes: 0,
       ackCommittedBytes: 0,
@@ -334,7 +463,26 @@ export class TerminalController {
       const payload = new Uint8Array(rawBuffer, FRAME_HEADER_LEN);
       managed.receivedBytes += payload.byteLength;
 
-      managed.term.write(payload, () => {
+      let writeTarget: Uint8Array | string = payload;
+      if (
+        this.logHighlight &&
+        payload.byteLength > 4 &&
+        managed.term.buffer.active.type === "normal"
+      ) {
+        const decoded = managed.decoder.decode(payload, { stream: true });
+        if (
+          decoded.includes("ERROR") ||
+          decoded.includes("WARN") ||
+          decoded.includes("FAILED") ||
+          decoded.includes("FATAL") ||
+          decoded.includes("PANIC") ||
+          decoded.includes("CRITICAL")
+        ) {
+          writeTarget = highlightPlainLogText(decoded);
+        }
+      }
+
+      managed.term.write(writeTarget, () => {
         if (managed.disposed) return;
         managed.parsedBytes += payload.byteLength;
         if (byteOffsetEnd > managed.pendingAckOffset) {
@@ -408,30 +556,49 @@ export class TerminalController {
     }
   }
 
-  private wireInputAndResize(managed: ManagedPane, container: HTMLElement): void {
+  private writeEncodedInput(managed: ManagedPane, data: string): void {
     const writeCmd = managed.kind === "local" ? "write_local_input" : "write_ssh_input";
+    const encoded = textEncoder.encode(data);
+    // Chunk large pastes so input never exceeds backend MAX_INPUT_BYTES (64 KiB)
+    void (async () => {
+      for (let off = 0; off < encoded.length; off += INPUT_CHUNK_BYTES) {
+        if (managed.disposed) return;
+        const slice = Array.from(encoded.subarray(off, off + INPUT_CHUNK_BYTES));
+        try {
+          await invoke(writeCmd, {
+            paneId: managed.backendPaneId,
+            epoch: managed.epoch,
+            streamGeneration: managed.streamGeneration,
+            data: slice,
+          });
+        } catch (err) {
+          managed.error = String(err);
+          this.scheduleStatsEmit(managed, true);
+          return;
+        }
+      }
+    })();
+  }
+
+  private wireInputAndResize(managed: ManagedPane, container: HTMLElement): void {
     managed.term.onData((data: string) => {
       if (managed.disposed || managed.backendPaneId === 0) return;
-      const encoded = textEncoder.encode(data);
-      // Chunk large pastes so input never exceeds backend MAX_INPUT_BYTES (64 KiB)
-      void (async () => {
-        for (let off = 0; off < encoded.length; off += INPUT_CHUNK_BYTES) {
-          if (managed.disposed) return;
-          const slice = Array.from(encoded.subarray(off, off + INPUT_CHUNK_BYTES));
-          try {
-            await invoke(writeCmd, {
-              paneId: managed.backendPaneId,
-              epoch: managed.epoch,
-              streamGeneration: managed.streamGeneration,
-              data: slice,
-            });
-          } catch (err) {
-            managed.error = String(err);
-            this.scheduleStatsEmit(managed, true);
-            return;
-          }
-        }
-      })();
+      this.writeEncodedInput(managed, data);
+      this.onUserInput?.(managed.uiPaneId, data);
+    });
+
+    managed.term.onSelectionChange(() => {
+      if (!this.copyOnSelect || managed.disposed) return;
+      if (managed.term.hasSelection()) {
+        const text = managed.term.getSelection();
+        if (text) void navigator.clipboard.writeText(text).catch(() => {});
+      }
+    });
+
+    container.addEventListener("contextmenu", (ev: MouseEvent) => {
+      if (!this.rightClickPaste || managed.disposed) return;
+      ev.preventDefault();
+      this.onRightClickPaste?.(managed.uiPaneId);
     });
 
     const ro = new ResizeObserver(() => {

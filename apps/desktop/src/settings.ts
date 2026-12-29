@@ -23,6 +23,12 @@ export interface TerminalSettings {
   multilinePasteGuard: boolean;
   /** Conditional M5 feature flag per acceptance/manifest.yaml (default OFF). */
   remoteEditExplicitOverwrite: boolean;
+  showResourceMonitor: boolean;
+  copyOnSelect: boolean;
+  rightClickPaste: boolean;
+  logHighlight: boolean;
+  historyDrawerOpen: boolean;
+  sidebarWidth: number;
 }
 
 export const DEFAULT_SETTINGS: TerminalSettings = {
@@ -36,6 +42,12 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   optionAsMeta: false,
   multilinePasteGuard: true,
   remoteEditExplicitOverwrite: false,
+  showResourceMonitor: true,
+  copyOnSelect: false,
+  rightClickPaste: false,
+  logHighlight: true,
+  historyDrawerOpen: true,
+  sidebarWidth: 268,
 };
 
 export const FONT_PRESETS: { label: string; value: string }[] = [
@@ -274,6 +286,32 @@ export function loadSettings(): TerminalSettings {
         typeof parsed.remoteEditExplicitOverwrite === "boolean"
           ? parsed.remoteEditExplicitOverwrite
           : DEFAULT_SETTINGS.remoteEditExplicitOverwrite,
+      showResourceMonitor:
+        typeof parsed.showResourceMonitor === "boolean"
+          ? parsed.showResourceMonitor
+          : DEFAULT_SETTINGS.showResourceMonitor,
+      copyOnSelect:
+        typeof parsed.copyOnSelect === "boolean"
+          ? parsed.copyOnSelect
+          : DEFAULT_SETTINGS.copyOnSelect,
+      rightClickPaste:
+        typeof parsed.rightClickPaste === "boolean"
+          ? parsed.rightClickPaste
+          : DEFAULT_SETTINGS.rightClickPaste,
+      logHighlight:
+        typeof parsed.logHighlight === "boolean"
+          ? parsed.logHighlight
+          : DEFAULT_SETTINGS.logHighlight,
+      historyDrawerOpen:
+        typeof parsed.historyDrawerOpen === "boolean"
+          ? parsed.historyDrawerOpen
+          : DEFAULT_SETTINGS.historyDrawerOpen,
+      sidebarWidth:
+        typeof parsed.sidebarWidth === "number" &&
+        parsed.sidebarWidth >= 200 &&
+        parsed.sidebarWidth <= 420
+          ? Math.round(parsed.sidebarWidth)
+          : DEFAULT_SETTINGS.sidebarWidth,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

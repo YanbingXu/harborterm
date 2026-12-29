@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ssh-start-local-forward"
+description = "Enables the ssh_start_local_forward command without any pre-configured scope."
+commands.allow = ["ssh_start_local_forward"]
+
+[[permission]]
+identifier = "deny-ssh-start-local-forward"
+description = "Denies the ssh_start_local_forward command without any pre-configured scope."
+commands.deny = ["ssh_start_local_forward"]
