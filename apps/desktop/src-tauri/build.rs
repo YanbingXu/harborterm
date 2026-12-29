@@ -1,6 +1,7 @@
 fn main() {
     let attrs = tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "probe_x11_status",
             "list_profiles",
             "upsert_profile",
             "delete_profile",

@@ -4,8 +4,9 @@ use harborterm_core::protocol_ssh::Auth;
 use harborterm_core::pty_manager::{CreatedPane, FrameSink, PtyManager};
 use harborterm_core::ssh_config::{parse_ssh_config_file, SshConfigImportReport};
 use harborterm_core::ssh_manager::{
-    HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig, KbdPromptSink,
-    ProgressSink, RemoteEditHandle, SaveEditOutcome, SshManager, SshPaneConnected,
+    probe_local_x11, HarborRemoteEntry, HostKeyAnswer, HostKeyPromptSink, JumpHopConfig,
+    KbdPromptSink, ProgressSink, RemoteEditHandle, SaveEditOutcome, SshManager, SshPaneConnected,
+    X11ProbeStatus,
 };
 use harborterm_core::storage::{AuthMethodKind, ProfileStore, SshProfile};
 use serde::Serialize;
@@ -142,6 +143,12 @@ fn file_path_to_pathbuf(fp: FilePath) -> Result<PathBuf, String> {
 }
 
 // --- SQLite Profile & Scoped Keychain Commands ---
+
+#[tauri::command]
+fn probe_x11_status(window: WebviewWindow) -> Result<X11ProbeStatus, String> {
+    let _ = verify_main_window(&window)?;
+    Ok(probe_local_x11())
+}
 
 #[tauri::command]
 fn list_profiles(
@@ -458,6 +465,7 @@ async fn connect_ssh_pane(
             profile.username,
             auth,
             jump,
+            profile.forward_x11,
             rows,
             cols,
             prompt_sink,
@@ -928,6 +936,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            probe_x11_status,
             list_profiles,
             upsert_profile,
             delete_profile,

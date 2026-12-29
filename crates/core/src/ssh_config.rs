@@ -96,6 +96,7 @@ pub fn parse_ssh_config(content: &str, home_dir: Option<&str>) -> SshConfigImpor
                             .collect::<String>()
                     )
                 }),
+                forward_x11: false,
             });
         }
     };

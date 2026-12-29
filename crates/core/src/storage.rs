@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +31,9 @@ pub struct SshProfile {
     /// Optional single-hop ProxyJump profile ID (schema v2).
     #[serde(default)]
     pub jump_profile_id: Option<String>,
+    /// Optional X11 forwarding flag (schema v3, default false).
+    #[serde(default)]
+    pub forward_x11: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +91,12 @@ impl ProfileStore {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
+        if ver > CURRENT_SCHEMA_VERSION {
+            return Err(StorageError::Invalid(format!(
+                "unsupported future schema version {ver} (max supported: {CURRENT_SCHEMA_VERSION})"
+            )));
+        }
+
         if ver < 1 {
             conn.execute_batch(
                 "BEGIN IMMEDIATE;
@@ -114,6 +123,16 @@ impl ProfileStore {
                 "BEGIN IMMEDIATE;
                  ALTER TABLE ssh_profiles ADD COLUMN jump_profile_id TEXT;
                  INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');
+                 COMMIT;",
+            )?;
+            ver = 2;
+        }
+
+        if ver < 3 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE ssh_profiles ADD COLUMN forward_x11 INTEGER NOT NULL DEFAULT 0;
+                 INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');
                  COMMIT;",
             )?;
         }
@@ -152,8 +171,8 @@ impl ProfileStore {
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO ssh_profiles (id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%s', 'now'))
+            "INSERT INTO ssh_profiles (id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id, forward_x11, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, strftime('%s', 'now'))
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                group_name = excluded.group_name,
@@ -164,6 +183,7 @@ impl ProfileStore {
                key_path = excluded.key_path,
                favorite = excluded.favorite,
                jump_profile_id = excluded.jump_profile_id,
+               forward_x11 = excluded.forward_x11,
                updated_at = excluded.updated_at",
             params![
                 profile.id,
@@ -176,6 +196,7 @@ impl ProfileStore {
                 profile.key_path,
                 if profile.favorite { 1i64 } else { 0i64 },
                 profile.jump_profile_id,
+                if profile.forward_x11 { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -184,7 +205,7 @@ impl ProfileStore {
     pub fn list_profiles(&self) -> Result<Vec<SshProfile>, StorageError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id
+            "SELECT id, name, group_name, host, port, username, auth_method, key_path, favorite, jump_profile_id, forward_x11
              FROM ssh_profiles
              ORDER BY favorite DESC, group_name ASC, name ASC",
         )?;
@@ -206,6 +227,7 @@ impl ProfileStore {
                 key_path: row.get(7)?,
                 favorite: row.get::<_, i64>(8)? != 0,
                 jump_profile_id: row.get(9)?,
+                forward_x11: row.get::<_, i64>(10)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -269,11 +291,12 @@ mod tests {
             .unwrap();
         }
 
-        // Opening ProfileStore must migrate v1 -> v2 seamlessly while preserving legacy rows
-        let store = ProfileStore::open(&db).expect("migrate v1 -> v2");
-        assert_eq!(store.schema_version().unwrap(), 2);
+        // Opening ProfileStore must migrate v1 -> v3 seamlessly while preserving legacy rows
+        let store = ProfileStore::open(&db).expect("migrate v1 -> v3");
+        assert_eq!(store.schema_version().unwrap(), 3);
         let legacy = store.get_profile("legacy-1").unwrap().expect("legacy preserved");
         assert_eq!(legacy.jump_profile_id, None);
+        assert!(!legacy.forward_x11);
 
         let p = SshProfile {
             id: "prof-2".into(),
@@ -286,11 +309,25 @@ mod tests {
             key_path: Some("/tmp/id_ed25519".into()),
             favorite: false,
             jump_profile_id: Some("legacy-1".into()),
+            forward_x11: true,
         };
-        store.upsert_profile(&p).expect("insert v2 profile");
+        store.upsert_profile(&p).expect("insert v3 profile");
         assert!(store.toggle_favorite("prof-2").unwrap());
         let fetched = store.get_profile("prof-2").unwrap().unwrap();
         assert!(fetched.favorite);
         assert_eq!(fetched.jump_profile_id.as_deref(), Some("legacy-1"));
+        assert!(fetched.forward_x11);
+
+        // Future schema version must be refused cleanly
+        drop(store);
+        {
+            let raw = Connection::open(&db).unwrap();
+            raw.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '99')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(ProfileStore::open(&db).is_err());
     }
 }

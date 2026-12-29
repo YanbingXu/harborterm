@@ -12,7 +12,7 @@ use crate::pty_manager::{FrameSink, MAX_INPUT_BYTES, MAX_PANES_PER_WINDOW};
 use protocol_ssh::{
     Auth, CancellationToken, ConnectOptions, FileKnownHosts, HostKeyDecider, HostKeyDecision,
     HostKeyInfo, KbdAnswers, KbdInteractive, KbdRequest, RemoteKind, RemoteStat, SftpClient,
-    ShellEvent, ShellWriter, SshError, SshSession, Target, TransferOptions,
+    ShellEvent, ShellWriter, SshError, SshSession, Target, TransferOptions, X11Forward,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,52 @@ pub struct JumpHopConfig {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct X11ProbeStatus {
+    pub available: bool,
+    pub xquartz_installed: bool,
+    pub display: Option<String>,
+    pub note: String,
+}
+
+/// X01: Read-only probe for local XQuartz installation and DISPLAY socket.
+/// Never blocks SSH/SFTP when XQuartz is missing.
+pub fn probe_local_x11() -> X11ProbeStatus {
+    let xquartz_installed = Path::new("/Applications/Utilities/XQuartz.app").exists()
+        || Path::new("/opt/X11/bin/Xquartz").exists();
+    let display_env = std::env::var("DISPLAY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match (xquartz_installed, display_env) {
+        (true, Some(disp)) if protocol_ssh::x11::parse_display(&disp).is_some() => X11ProbeStatus {
+            available: true,
+            xquartz_installed: true,
+            display: Some(disp.clone()),
+            note: format!("XQuartz ready (DISPLAY={disp})"),
+        },
+        (true, Some(disp)) => X11ProbeStatus {
+            available: false,
+            xquartz_installed: true,
+            display: Some(disp.clone()),
+            note: format!("XQuartz installed, but DISPLAY '{disp}' is invalid"),
+        },
+        (true, None) => X11ProbeStatus {
+            available: false,
+            xquartz_installed: true,
+            display: None,
+            note: "XQuartz installed, but DISPLAY is not set (launch XQuartz first)".into(),
+        },
+        (false, _) => X11ProbeStatus {
+            available: false,
+            xquartz_installed: false,
+            display: None,
+            note: "XQuartz not installed (install via `brew install --cask xquartz` for Linux GUI/EDA)".into(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SshPaneConnected {
     pub pane_id: u32,
     pub epoch: u64,
@@ -61,6 +107,7 @@ pub struct SshPaneConnected {
     pub sftp_ready: bool,
     pub sftp_status_note: String,
     pub initial_remote_dir: String,
+    pub x11_status_note: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -350,6 +397,7 @@ impl SshManager {
         username: String,
         auth: Auth,
         jump: Option<JumpHopConfig>,
+        forward_x11: bool,
         rows: u16,
         cols: u16,
         prompt_sink: HostKeyPromptSink,
@@ -390,6 +438,33 @@ impl SshManager {
                 prompt_sink: ksink,
             }));
         }
+
+        // X01/X02: Attach X11 proxy cookie forwarding if requested & local XQuartz DISPLAY is ready;
+        // degrade cleanly without blocking SSH/SFTP if XQuartz is absent.
+        let x11_status_note = if forward_x11 {
+            let probe = probe_local_x11();
+            if probe.available {
+                if let Some(disp_str) = probe.display.as_deref() {
+                    if let Some((display, screen)) = protocol_ssh::x11::parse_display(disp_str) {
+                        let cookie = protocol_ssh::x11::local_cookie(disp_str);
+                        opts.x11 = Some(X11Forward {
+                            display,
+                            screen,
+                            cookie,
+                        });
+                        format!("X11 Enabled ({disp_str})")
+                    } else {
+                        "X11 Degraded (invalid DISPLAY)".into()
+                    }
+                } else {
+                    "X11 Degraded (DISPLAY unset)".into()
+                }
+            } else {
+                format!("X11 Degraded ({})", probe.note)
+            }
+        } else {
+            "X11 Off".into()
+        };
 
         let target = Target {
             host: host.clone(),
@@ -588,6 +663,7 @@ impl SshManager {
             sftp_ready,
             sftp_status_note,
             initial_remote_dir,
+            x11_status_note,
         })
     }
 

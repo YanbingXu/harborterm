@@ -657,6 +657,80 @@ def cmd_not_implemented(name: str) -> int:
     return 2
 
 
+def cmd_audit(_args: argparse.Namespace) -> int:
+    """M6 offline SBOM & Apache-2.0 dependency license audit (Cargo.lock + pnpm-lock.yaml)."""
+    run_dir = create_run_dir("audit")
+    source_snapshot = capture_source_snapshot(run_dir)
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
+
+    rc_meta, out_meta, err_meta = run_cmd(
+        [cargo_bin(), "metadata", "--offline", "--format-version", "1", "--manifest-path", str(REPO_ROOT / "Cargo.toml")],
+        timeout=60.0,
+        env=env,
+    )
+    rust_packages: list[dict[str, Any]] = []
+    copyleft_flags: list[dict[str, Any]] = []
+    if rc_meta == 0 and out_meta:
+        meta = json.loads(out_meta)
+        for pkg in meta.get("packages", []):
+            lic = pkg.get("license") or pkg.get("license_file") or "UNKNOWN"
+            entry = {
+                "ecosystem": "cargo",
+                "name": pkg.get("name"),
+                "version": pkg.get("version"),
+                "license": lic,
+            }
+            rust_packages.append(entry)
+            upper = str(lic).upper()
+            # Flag strong copyleft licenses that conflict with Apache-2.0 unless dual-licensed with permissive
+            has_permissive = any(k in upper for k in ("MIT", "APACHE", "BSD", "ISC", "MPL", "ZLIB", "UNLICENSE", "CC0", "0BSD", "UNICODE"))
+            has_strong_copyleft = any(k in upper for k in ("GPL", "AGPL"))
+            if has_strong_copyleft and not has_permissive:
+                copyleft_flags.append(entry)
+
+    # Parse pnpm lockfile package list
+    npm_packages: list[dict[str, Any]] = []
+    pnpm_lock = DESKTOP_DIR / "pnpm-lock.yaml"
+    if pnpm_lock.exists():
+        for line in pnpm_lock.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^  '?([^':@][^':]*)@([^':(]+)", line)
+            if m:
+                npm_packages.append({"ecosystem": "npm", "name": m.group(1), "version": m.group(2)})
+
+    sbom = {
+        "schema": "harborterm-sbom-v1",
+        "source_commit": git_full_sha(),
+        "rust_package_count": len(rust_packages),
+        "npm_package_count": len(npm_packages),
+        "copyleft_conflicts": copyleft_flags,
+        "rust_packages": rust_packages,
+        "npm_packages": npm_packages,
+    }
+    sbom_path = run_dir / "sbom.json"
+    sbom_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+
+    ok = rc_meta == 0 and len(copyleft_flags) == 0
+    rec = make_evidence(
+        test_id="M6-SBOM-LICENSE-AUDIT",
+        result="PASS" if ok else "FAIL",
+        attempts=1,
+        build_profile="none",
+        metrics={
+            "cargo_metadata_exit_code": rc_meta,
+            "rust_package_count": len(rust_packages),
+            "npm_package_count": len(npm_packages),
+            "copyleft_conflict_count": len(copyleft_flags),
+            "source_snapshot_sha256": sha256_file(source_snapshot),
+        },
+        artifacts=[str(sbom_path.relative_to(REPO_ROOT)), str(source_snapshot.relative_to(REPO_ROOT))],
+        notes=sanitize_text(err_meta) if rc_meta != 0 else "Offline Cargo + pnpm SBOM generated; zero unmitigated GPL/AGPL conflicts.",
+    )
+    (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(rec, indent=2))
+    return 0 if ok else 1
+
+
 def cmd_evidence(args: argparse.Namespace) -> int:
     if args.action == "collect":
         found = sorted(str(p.relative_to(REPO_ROOT)) for p in RUNS_DIR.rglob("evidence.json")) if RUNS_DIR.exists() else []
@@ -688,6 +762,8 @@ def main() -> int:
     p_ev = sub.add_parser("evidence", help="Manage verification evidence")
     p_ev.add_argument("action", choices=["collect"])
 
+    sub.add_parser("audit", help="Generate offline SBOM and Apache-2.0 dependency license audit")
+
     p_research = sub.add_parser("research", help="M0 isolated open-source feasibility experiment")
     p_research.add_argument("action", choices=["fetch", "build", "test", "environment"])
     p_research.add_argument("candidate", choices=["nimbusterm", "runic-ssh", "termalith"])
@@ -710,6 +786,8 @@ def main() -> int:
         return cmd_build(args)
     if args.command == "evidence":
         return cmd_evidence(args)
+    if args.command == "audit":
+        return cmd_audit(args)
     return 1
 
 

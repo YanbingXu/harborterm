@@ -13,7 +13,7 @@ mod known_hosts;
 mod proxy;
 mod session;
 mod sftp;
-mod x11;
+pub mod x11;
 
 pub use error::SshError;
 pub use forward::{ForwardHandle, ForwardKind, MAX_FORWARD_CONNECTIONS, start_forward};

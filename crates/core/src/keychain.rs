@@ -197,6 +197,7 @@ mod tests {
             key_path: Some("/keys/id_ed25519".into()),
             favorite: false,
             jump_profile_id: None,
+            forward_x11: false,
         }
     }
 

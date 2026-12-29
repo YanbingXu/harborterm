@@ -7,6 +7,7 @@
     "core:default",
     "dialog:allow-open",
     "dialog:allow-save",
+    "allow-probe-x11-status",
     "allow-list-profiles",
     "allow-upsert-profile",
     "allow-delete-profile",

@@ -44,6 +44,14 @@ interface SshProfile {
   key_path: string | null;
   favorite: boolean;
   jump_profile_id: string | null;
+  forward_x11: boolean;
+}
+
+interface X11ProbeStatus {
+  available: boolean;
+  xquartz_installed: boolean;
+  display: string | null;
+  note: string;
 }
 
 interface SshConfigImportReport {
@@ -414,6 +422,8 @@ export function App() {
   const [draftAuth, setDraftAuth] = useState<AuthMethodKind>("key_file");
   const [draftKeyPath, setDraftKeyPath] = useState("");
   const [draftJumpId, setDraftJumpId] = useState("");
+  const [draftForwardX11, setDraftForwardX11] = useState(false);
+  const [x11Probe, setX11Probe] = useState<X11ProbeStatus | null>(null);
 
   // Password / Passphrase connect modal (supports target + jump + optional macOS Keychain)
   const [connectPromptProfile, setConnectPromptProfile] = useState<SshProfile | null>(null);
@@ -549,6 +559,9 @@ export function App() {
 
   useEffect(() => {
     void reloadProfiles();
+    void invoke<X11ProbeStatus>("probe_x11_status")
+      .then((res) => setX11Probe(res))
+      .catch(() => {});
   }, [reloadProfiles]);
 
   // Listen to backend host-key, keyboard-interactive/OTP & transfer progress events
@@ -1051,6 +1064,7 @@ export function App() {
       key_path: draftAuth === "key_file" ? draftKeyPath.trim() || null : null,
       favorite: false,
       jump_profile_id: draftJumpId || null,
+      forward_x11: draftForwardX11,
     };
     await invoke("upsert_profile", { profile });
     setShowNewProfile(false);
@@ -1061,6 +1075,7 @@ export function App() {
     setDraftUser("");
     setDraftKeyPath("");
     setDraftJumpId("");
+    setDraftForwardX11(false);
     await reloadProfiles();
   };
 
@@ -1560,6 +1575,20 @@ export function App() {
                         </option>
                       ))}
                     </select>
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        checked={draftForwardX11}
+                        onChange={(e) => setDraftForwardX11(e.target.checked)}
+                      />
+                      Forward X11 (Linux GUI / EDA)
+                    </label>
+                    {draftForwardX11 && x11Probe && (
+                      <div className="follow-status" title={x11Probe.note}>
+                        {x11Probe.available ? "✓ " : "⚠ "}
+                        {x11Probe.note}
+                      </div>
+                    )}
                     <div className="form-row">
                       <button className="tb-btn btn-primary" onClick={handleSaveProfile}>
                         Save
@@ -1617,6 +1646,7 @@ export function App() {
                                     <div className="session-name">
                                       <span>{p.name}</span>
                                       {jp && <span className="jump-badge">via {jp.name}</span>}
+                                      {p.forward_x11 && <span className="jump-badge">X11</span>}
                                     </div>
                                     <div className="session-sub">
                                       {p.username}@{p.host}:{p.port}
