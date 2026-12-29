@@ -854,6 +854,48 @@ fn open_external_url(window: WebviewWindow, url: String) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+#[tauri::command]
+fn clipboard_write_text(window: WebviewWindow, text: String) -> Result<(), String> {
+    verify_main_window(&window)?;
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err("CLIPBOARD_TEXT_TOO_LARGE".into());
+    }
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to invoke pbcopy: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("pbcopy write failed: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("pbcopy wait failed: {e}"))?;
+    if !status.success() {
+        return Err("pbcopy exited with error".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clipboard_read_text(window: WebviewWindow) -> Result<String, String> {
+    verify_main_window(&window)?;
+    let output = std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .map_err(|e| format!("failed to invoke pbpaste: {e}"))?;
+    if !output.status.success() {
+        return Err("pbpaste exited with error".into());
+    }
+    let bytes = if output.stdout.len() > MAX_CLIPBOARD_BYTES {
+        &output.stdout[..MAX_CLIPBOARD_BYTES]
+    } else {
+        &output.stdout
+    };
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
 fn build_native_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let settings_item =
         MenuItem::with_id(app, "open-settings", "偏好设置…", true, Some("CmdOrCtrl+,"))?;
@@ -1125,6 +1167,8 @@ pub fn run() {
             ssh_stop_local_forward,
             ssh_list_local_forwards,
             open_external_url,
+            clipboard_write_text,
+            clipboard_read_text,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HarborTerm");

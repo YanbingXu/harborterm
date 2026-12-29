@@ -45,6 +45,8 @@
     "allow-ssh-start-local-forward",
     "allow-ssh-stop-local-forward",
     "allow-ssh-list-local-forwards",
-    "allow-open-external-url"
+    "allow-open-external-url",
+    "allow-clipboard-write-text",
+    "allow-clipboard-read-text"
   ]
 }

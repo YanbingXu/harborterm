@@ -376,7 +376,12 @@ export class TerminalController {
       if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
         const lower = ev.key.toLowerCase();
         if (lower === "c" && term.hasSelection()) {
-          void navigator.clipboard.writeText(term.getSelection());
+          const sel = term.getSelection();
+          if (sel) {
+            void invoke("clipboard_write_text", { text: sel }).catch(() =>
+              navigator.clipboard.writeText(sel).catch(() => {})
+            );
+          }
           return false;
         }
         if (lower === "v") return false;
@@ -587,19 +592,37 @@ export class TerminalController {
       this.onUserInput?.(managed.uiPaneId, data);
     });
 
-    managed.term.onSelectionChange(() => {
+    let lastCopiedSelection = "";
+    const copySelectionIfNeeded = () => {
       if (!this.copyOnSelect || managed.disposed) return;
       if (managed.term.hasSelection()) {
         const text = managed.term.getSelection();
-        if (text) void navigator.clipboard.writeText(text).catch(() => {});
+        if (text && text !== lastCopiedSelection) {
+          lastCopiedSelection = text;
+          void invoke("clipboard_write_text", { text }).catch(() =>
+            navigator.clipboard.writeText(text).catch(() => {})
+          );
+        }
+      } else {
+        lastCopiedSelection = "";
       }
+    };
+
+    container.addEventListener("mouseup", () => {
+      // Wait a tick for xterm.js to finalize selection on mouseup (handles drag & double/triple-click)
+      window.setTimeout(copySelectionIfNeeded, 15);
     });
 
-    container.addEventListener("contextmenu", (ev: MouseEvent) => {
-      if (!this.rightClickPaste || managed.disposed) return;
-      ev.preventDefault();
-      this.onRightClickPaste?.(managed.uiPaneId);
-    });
+    container.addEventListener(
+      "contextmenu",
+      (ev: MouseEvent) => {
+        if (!this.rightClickPaste || managed.disposed) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.onRightClickPaste?.(managed.uiPaneId);
+      },
+      true
+    );
 
     const ro = new ResizeObserver(() => {
       if (!managed.disposed && container.clientWidth > 0 && container.clientHeight > 0) {

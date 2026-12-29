@@ -40,6 +40,8 @@ fn main() {
             "ssh_stop_local_forward",
             "ssh_list_local_forwards",
             "open_external_url",
+            "clipboard_write_text",
+            "clipboard_read_text",
         ]),
     );
     tauri_build::try_build(attrs).expect("failed to run tauri-build");

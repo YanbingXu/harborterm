@@ -807,8 +807,8 @@ export function App() {
   };
 
   rightClickPasteRef.current = (uiPaneId: string) => {
-    void navigator.clipboard
-      .readText()
+    void invoke<string>("clipboard_read_text")
+      .catch(() => navigator.clipboard.readText())
       .then((text) => {
         if (!text) return;
         if (settings.multilinePasteGuard && (text.includes("\n") || text.includes("\r"))) {
