@@ -35,9 +35,8 @@ impl Default for TransferOptions {
 }
 
 /// Writes (32 KiB each) under way at once, per file, on a connection that
-/// also carries a terminal. Everything queued goes out before the next key
-/// press, so more makes typing lag during an upload on a slow line.
-const WRITES_AHEAD: usize = 16;
+/// also carries a terminal. Bounded within 4..=8 per contracts/files.md (H09).
+const WRITES_AHEAD: usize = 6;
 /// The same on a connection only for files. More writes under way make
 /// uploads to distant servers faster: otherwise each one waits for answers.
 const WRITES_AHEAD_FILES_ONLY: usize = 64;
@@ -712,25 +711,30 @@ mod tests {
             if self.on_open == OnOpen::Refuses && attrs.permissions.is_some() {
                 return Err(StatusCode::Failure);
             }
-            Ok(Handle { id, handle: name })
+            Ok(Handle { id, handle: name.into() })
         }
 
         async fn write(
             &mut self,
             id: u32,
-            handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
             _offset: u64,
             data: Vec<u8>,
         ) -> Result<Status, StatusCode> {
             let mut disk = self.disk.lock().unwrap();
-            let file = disk.files.get_mut(&handle).ok_or(StatusCode::Failure)?;
+            let handle_key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+            let file = disk.files.get_mut(&handle_key).ok_or(StatusCode::Failure)?;
             file.0.extend(data);
             let mode = file.1;
             disk.while_writing.push(mode);
             Ok(ok(id))
         }
 
-        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, StatusCode> {
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<Status, StatusCode> {
             Ok(ok(id))
         }
 
@@ -804,17 +808,21 @@ mod tests {
             _flags: OpenFlags,
             _attrs: FileAttributes,
         ) -> Result<Handle, StatusCode> {
-            Ok(Handle { id, handle: name })
+            Ok(Handle { id, handle: name.into() })
         }
 
-        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, StatusCode> {
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<Status, StatusCode> {
             Ok(ok(id))
         }
 
         async fn read(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
             offset: u64,
             _len: u32,
         ) -> Result<russh_sftp::protocol::Data, StatusCode> {

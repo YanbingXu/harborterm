@@ -71,13 +71,7 @@ pub fn parse_ssh_config(content: &str, home_dir: Option<&str>) -> SshConfigImpor
             } else {
                 AuthMethodKind::Agent
             };
-            let id = format!(
-                "sshcfg-{}",
-                h.alias
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                    .collect::<String>()
-            );
+            let id = alias_to_profile_id(&h.alias);
             out.push(SshProfile {
                 id,
                 name: h.alias,
@@ -88,14 +82,7 @@ pub fn parse_ssh_config(content: &str, home_dir: Option<&str>) -> SshConfigImpor
                 auth_method,
                 key_path: h.identity_file,
                 favorite: false,
-                jump_profile_id: h.proxy_jump.map(|j| {
-                    format!(
-                        "sshcfg-{}",
-                        j.chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                            .collect::<String>()
-                    )
-                }),
+                jump_profile_id: h.proxy_jump.map(|j| alias_to_profile_id(&j)),
                 forward_x11: false,
             });
         }
@@ -224,6 +211,28 @@ pub fn parse_ssh_config_file(path: &Path, home_dir: Option<&str>) -> Result<SshC
     Ok(parse_ssh_config(&content, home_dir))
 }
 
+fn alias_to_profile_id(alias: &str) -> String {
+    // H11: Append a deterministic FNV-1a 64-bit hash of the exact alias so
+    // distinct aliases like `lab.a` and `lab_a` never collide on the same ID
+    // while remaining idempotent across repeated imports and ProxyJump links.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in alias.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let slug: String = alias
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("sshcfg-{slug}-{hash:08x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,7 +276,7 @@ Host prod-db
         let db = &report.imported[1];
         assert_eq!(db.name, "prod-db");
         assert_eq!(db.host, "10.0.1.50");
-        assert_eq!(db.jump_profile_id.as_deref(), Some("sshcfg-bastion"));
+        assert_eq!(db.jump_profile_id.as_deref(), Some(bastion.id.as_str()));
 
         // Verify dangerous directives were explicitly reported as skipped/blocked
         let joined = report.skipped_directives.join("\n");
@@ -276,5 +285,25 @@ Host prod-db
         assert!(joined.contains("LocalCommand"));
         assert!(joined.contains("ProxyCommand"));
         assert!(joined.contains("LocalForward"));
+    }
+
+    #[test]
+    fn h11_distinct_aliases_with_punctuation_never_collide() {
+        let cfg = r#"
+Host lab.a
+  HostName 10.1.1.1
+  User alice
+
+Host lab_a
+  HostName 10.1.1.2
+  User bob
+  ProxyJump lab.a
+"#;
+        let report = parse_ssh_config(cfg, Some("/Users/tester"));
+        assert_eq!(report.imported.len(), 2);
+        let a = &report.imported[0];
+        let b = &report.imported[1];
+        assert_ne!(a.id, b.id, "lab.a and lab_a must not collide on profile id");
+        assert_eq!(b.jump_profile_id.as_deref(), Some(a.id.as_str()));
     }
 }

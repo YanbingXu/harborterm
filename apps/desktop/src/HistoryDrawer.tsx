@@ -125,7 +125,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
       {tab === "history" ? (
         <>
           <div className="drawer-subbar">
-            <span>单击填回 · 双击执行</span>
+            <span>单击填入 · 点 ▶ 执行</span>
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
               <button
                 className="link-btn"
@@ -143,7 +143,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           <div className="list-scroll drawer-list">
             {filteredHistory.length === 0 ? (
               <div className="empty-hint">
-                暂无历史命令。在终端输入并回车执行命令后，会自动记录到这里（自动过滤含密码/Token的敏感命令）。
+                暂无历史记录。为防止无回显密码/OTP 落盘，V1 默认不自动采集原始终端按键；请在「片段」页手动保存常用命令。
               </div>
             ) : (
               filteredHistory.map((item) => {
@@ -153,8 +153,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                     key={item.id}
                     className="history-item"
                     onClick={() => onFillCommand(item.command)}
-                    onDoubleClick={() => onRunCommand(item.command)}
-                    title="单击填回终端命令行，双击直接执行"
+                    title="单击填入终端命令行（不自动回车）"
                   >
                     <div className="history-cmd">{item.command}</div>
                     <div className="history-meta">
@@ -162,16 +161,28 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         {scope === "all" ? `${item.sessionTitle} · ` : ""}
                         {formatRelativeTime(item.timestamp)}
                       </span>
-                      <button
-                        className={`icon-btn ${pinned ? "fav-on" : ""}`}
-                        title={pinned ? "已收藏到常用片段" : "收藏为常用片段"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!pinned) onPinToSnippet(item.command);
-                        }}
-                      >
-                        {pinned ? "★" : "☆"}
-                      </button>
+                      <div style={{ display: "inline-flex", gap: 4 }}>
+                        <button
+                          className="icon-btn"
+                          title="立即执行该命令"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRunCommand(item.command);
+                          }}
+                        >
+                          ▶
+                        </button>
+                        <button
+                          className={`icon-btn ${pinned ? "fav-on" : ""}`}
+                          title={pinned ? "已收藏到常用片段" : "收藏为常用片段"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!pinned) onPinToSnippet(item.command);
+                          }}
+                        >
+                          {pinned ? "★" : "☆"}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -207,12 +218,12 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
             </div>
           )}
           <div className="drawer-subbar">
-            <span>单击填回 · 双击执行</span>
+            <span>单击填入 · 点 ▶ 执行</span>
           </div>
           <div className="list-scroll drawer-list">
             {filteredSnippets.length === 0 ? (
               <div className="empty-hint">
-                暂无常用片段。点右上角 + 新建，或在历史命令中点 ☆ 一键收藏。
+                暂无常用片段。点右上角 + 新建常用命令片段。
               </div>
             ) : (
               filteredSnippets.map((s) => (
@@ -220,21 +231,32 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                   key={s.id}
                   className="history-item"
                   onClick={() => onFillCommand(s.command)}
-                  onDoubleClick={() => onRunCommand(s.command)}
-                  title="单击填回终端命令行，双击直接执行"
+                  title="单击填入终端命令行（不自动回车）"
                 >
                   <div className="snippet-label-row">
                     <span className="snippet-label">{s.label}</span>
-                    <button
-                      className="icon-btn hover-only"
-                      title="删除片段"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteSnippet(s.id);
-                      }}
-                    >
-                      <IconTrash size={12} />
-                    </button>
+                    <div style={{ display: "inline-flex", gap: 4 }}>
+                      <button
+                        className="icon-btn"
+                        title="立即执行该片段"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRunCommand(s.command);
+                        }}
+                      >
+                        ▶
+                      </button>
+                      <button
+                        className="icon-btn hover-only"
+                        title="删除片段"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSnippet(s.id);
+                        }}
+                      >
+                        <IconTrash size={12} />
+                      </button>
+                    </div>
                   </div>
                   <div className="history-cmd">{s.command}</div>
                 </div>

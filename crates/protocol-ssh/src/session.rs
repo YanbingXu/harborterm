@@ -415,6 +415,8 @@ fn client_config(legacy_algorithms: bool, keepalive: Option<Duration>) -> client
     client::Config {
         preferred: algorithms::preferred(legacy_algorithms),
         keepalive_interval: keepalive,
+        // P06 (H10): 3 missed keepalive probes before treating link as dead
+        keepalive_max: 3,
         ..Default::default()
     }
 }
@@ -584,16 +586,11 @@ impl SshSession {
             }
         };
         if kbd_follows(auth, &result) {
-            let password = match auth {
-                Auth::Password(pw) => Some(pw),
-                _ => None,
-            };
             let ok = crate::kbd::authenticate(
                 &mut handle,
                 &target.host,
                 target.port,
                 &target.user,
-                password,
                 opts.kbd.as_deref(),
             )
             .await?;
@@ -931,7 +928,17 @@ mod agent {
                 .authenticate_publickey_with(user, key, hash, &mut agent)
                 .await
                 .map_err(|e| SshError::Agent(e.to_string()))?;
-            if r.success() {
+            if r.success()
+                || matches!(
+                    r,
+                    AuthResult::Failure {
+                        partial_success: true,
+                        ..
+                    }
+                )
+            {
+                // H11: Stop immediately on partial_success so subsequent keys
+                // never clobber the server's remaining_methods for MFA/OTP.
                 return Ok(r);
             }
             last = Some(r);

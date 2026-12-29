@@ -53,32 +53,21 @@ pub(crate) fn offers_kbd(result: &AuthResult) -> bool {
         if remaining_methods.contains(&MethodKind::KeyboardInteractive))
 }
 
-fn is_password_prompt(p: &KbdPrompt) -> bool {
-    let t = p.text.to_lowercase();
-    // "One-time password:" wants a code; the saved password would only use
-    // up a try (and tell it to a second-factor service).
-    // Whole words, as prompts also hold user and host names.
-    let code = t.contains("one-time")
-        || t.contains("one time")
-        || t.split(|c: char| !c.is_alphanumeric())
-            .any(|w| ["onetime", "otp", "token", "passcode"].contains(&w));
-    !p.echo && !code && (t.contains("password") || t.contains("passphrase"))
-}
-
-/// Runs keyboard-interactive authentication. `password` answers at most one
-/// password-looking prompt; anything else is asked through `handler`.
+/// Runs keyboard-interactive authentication.
+/// Per SECURITY.md (H01): never auto-replay a saved or first-stage password
+/// based on server-controlled prompt text. Only empty prompt rounds receive an
+/// empty response; every non-empty prompt round is handed to the explicit UI
+/// handler.
 pub(crate) async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     host: &str,
     port: u16,
     user: &str,
-    password: Option<&Zeroizing<String>>,
     handler: Option<&dyn KbdInteractive>,
 ) -> Result<bool, SshError> {
     let mut response = handle
         .authenticate_keyboard_interactive_start(user, None)
         .await?;
-    let mut password_used = false;
     for _ in 0..MAX_ROUNDS {
         let (name, instructions, prompts) = match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
@@ -98,12 +87,6 @@ pub(crate) async fn authenticate(
             .collect();
         let answers: Vec<Zeroizing<String>> = if prompts.is_empty() {
             Vec::new()
-        } else if let (Some(pw), [p]) = (password, prompts.as_slice())
-            && !password_used
-            && is_password_prompt(p)
-        {
-            password_used = true;
-            vec![pw.clone()]
         } else {
             let Some(h) = handler else {
                 return Ok(false);
@@ -129,32 +112,4 @@ pub(crate) async fn authenticate(
             .await?;
     }
     Ok(false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn password_prompt_detection() {
-        let p = |text: &str, echo| KbdPrompt {
-            text: text.into(),
-            echo,
-        };
-        assert!(is_password_prompt(&p("Password: ", false)));
-        assert!(is_password_prompt(&p("admin@host's password:", false)));
-        assert!(is_password_prompt(&p("Password for me@footprint:", false)));
-        for code in [
-            "Verification code: ",
-            "One-time password (OATH) for `me': ",
-            "One Time Password: ",
-            "Password + Token: ",
-        ] {
-            assert!(!is_password_prompt(&p(code, false)), "{code}");
-        }
-        assert!(
-            !is_password_prompt(&p("Password: ", true)),
-            "echoed prompts are not secrets"
-        );
-    }
 }

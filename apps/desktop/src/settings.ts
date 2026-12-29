@@ -45,7 +45,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   showResourceMonitor: true,
   copyOnSelect: false,
   rightClickPaste: false,
-  logHighlight: true,
+  logHighlight: false,
   historyDrawerOpen: true,
   sidebarWidth: 268,
 };

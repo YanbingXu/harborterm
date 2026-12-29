@@ -437,14 +437,16 @@ def cmd_build(args: argparse.Namespace) -> int:
                     "test_bridge_absent": not has_webdriver,
                 }
             )
-            d1_ok = (
+            app_bundle_ok = (
                 d1_checks["min_version_ok"]
                 and d1_checks["codesign_sealed_ok"]
                 and d1_checks["test_bridge_absent"]
             )
+            d1_checks["app_bundle_ok"] = app_bundle_ok
 
             # Package a clean drag-to-Applications .dmg installer alongside the .app bundle
-            if d1_ok:
+            dmg_ok = False
+            if app_bundle_ok:
                 dmg_dir = REPO_ROOT / "target" / "release" / "bundle" / "dmg"
                 dmg_dir.mkdir(parents=True, exist_ok=True)
                 dmg_path = dmg_dir / "HarborTerm_0.1.0_aarch64.dmg"
@@ -472,11 +474,15 @@ def cmd_build(args: argparse.Namespace) -> int:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 d1_checks["dmg_exit_code"] = rc_dmg
                 if rc_dmg == 0 and dmg_path.exists():
+                    dmg_ok = True
                     d1_checks["dmg_path"] = str(dmg_path.relative_to(REPO_ROOT))
                     d1_checks["dmg_sha256"] = sha256_file(dmg_path)
                     d1_checks["dmg_bytes"] = dmg_path.stat().st_size
                 else:
                     d1_checks["dmg_error"] = sanitize_text(err_dmg)
+            d1_checks["dmg_ok"] = dmg_ok
+            # H13: Overall release build+package PASS requires both .app bundle AND .dmg creation
+            d1_ok = app_bundle_ok and dmg_ok
 
         rec = make_evidence(
             test_id="M0-D-D1-BUILD",
@@ -585,7 +591,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if target in ("m1", "m2"):
         run_dir = create_run_dir(f"verify-{target}")
         sha = git_full_sha()
+        current_dirty = git_worktree_dirty()
         latest_by_id: dict[str, dict[str, Any]] = {}
+        attempts_by_id: dict[str, list[str]] = {}
         if RUNS_DIR.exists():
             for ev_file in sorted(RUNS_DIR.rglob("evidence.json")):
                 try:
@@ -594,40 +602,72 @@ def cmd_verify(args: argparse.Namespace) -> int:
                     continue
                 items = data if isinstance(data, list) else [data]
                 for item in items:
-                    if isinstance(item, dict) and item.get("source_commit") == sha:
-                        tid = str(item.get("test_id", ""))
-                        if tid:
-                            latest_by_id[tid] = item
+                    if not isinstance(item, dict) or item.get("source_commit") != sha:
+                        continue
+                    tid = str(item.get("test_id", ""))
+                    if not tid:
+                        continue
+                    res = str(item.get("result", "NOT_RUN"))
+                    attempts_by_id.setdefault(tid, []).append(res)
+                    # H13: Reject dirty-tree evidence from satisfying clean release gates
+                    metrics = item.get("metrics") or {}
+                    if metrics.get("worktree_dirty") is True:
+                        continue
+                    latest_by_id[tid] = item
 
-        unit_ok = latest_by_id.get("M1-CORE-UNIT", {}).get("result") == "PASS"
-        ssh_ok = latest_by_id.get("M2-SSH-INTEROP", {}).get("result") == "PASS"
-        d1_ok = latest_by_id.get("M0-D-D1-BUILD", {}).get("result") == "PASS"
+        def status_of(tid: str) -> str:
+            if tid not in latest_by_id:
+                return "NOT_RUN"
+            return str(latest_by_id[tid].get("result", "NOT_RUN"))
+
+        unit_st = status_of("M1-CORE-UNIT")
+        ssh_st = status_of("M2-SSH-INTEROP")
+        d1_st = status_of("M0-D-D1-BUILD")
 
         if target == "m1":
             gates = {
-                "M1-CORE-UNIT": "PASS" if unit_ok else "NOT_RUN",
-                "M2-SSH-INTEROP": "PASS" if ssh_ok else "NOT_RUN",
-                "M0-D-D1-BUILD": "PASS" if d1_ok else "NOT_RUN",
+                "M1-CORE-UNIT": unit_st,
+                "M2-SSH-INTEROP": ssh_st,
+                "M0-D-D1-BUILD": d1_st,
                 "M0-C-NATIVE-E2E": "NOT_RUN",
             }
-            overall = "INCONCLUSIVE" if (unit_ok and ssh_ok and d1_ok) else "NOT_RUN"
-            note = "Core unit, real OpenSSH interop, and D1 release bundle verified; native WDIO/XCUI cold-run E2E remains NOT_RUN."
         else:
             gates = {
-                "M1-CORE-UNIT": "PASS" if unit_ok else "NOT_RUN",
-                "M2-SSH-INTEROP (B01-03/B10-13/B16/B18/B22-unicode/posix-rename)": "PASS" if ssh_ok else "NOT_RUN",
+                "M1-CORE-UNIT": unit_st,
+                "M2-SSH-INTEROP (B01-03/B10-13/B16/B18/B22-unicode/posix-rename)": ssh_st,
                 "B05-B09-FULL-PAM-AGENT-MATRIX": "NOT_RUN",
                 "X03-X04-XQUARTZ-GUI": "BLOCKED",
             }
-            overall = "INCONCLUSIVE" if (unit_ok and ssh_ok) else "NOT_RUN"
-            note = "Subset of M2 matrix verified on real OpenSSH 9.9p2; full PAM/Agent matrix is NOT_RUN and X11 GUI is BLOCKED pending XQuartz."
+
+        statuses = list(gates.values())
+        if any(s == "FAIL" for s in statuses):
+            overall = "FAIL"
+        elif all(s == "PASS" for s in statuses) and not current_dirty:
+            overall = "PASS"
+        elif any(s == "PASS" for s in statuses):
+            overall = "INCONCLUSIVE"
+        else:
+            overall = "NOT_RUN"
+
+        passed = [k for k, v in gates.items() if v == "PASS"]
+        pending = [f"{k}={v}" for k, v in gates.items() if v != "PASS"]
+        note = (
+            f"Clean-commit evidence summary for {sha[:8]} "
+            f"(worktree_dirty={current_dirty}): "
+            f"passed={len(passed)}/{len(gates)}; pending/non-pass: {', '.join(pending) or 'none'}."
+        )
 
         rec = make_evidence(
             test_id=f"VERIFY-{target.upper()}",
             result=overall,
             attempts=1,
             build_profile="release",
-            metrics={"gates": gates, "matched_commit_evidence_ids": sorted(latest_by_id.keys())},
+            metrics={
+                "gates": gates,
+                "worktree_dirty": current_dirty,
+                "attempts_history": attempts_by_id,
+                "matched_clean_evidence_ids": sorted(latest_by_id.keys()),
+            },
             notes=note,
         )
         (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
@@ -689,28 +729,53 @@ def cmd_audit(_args: argparse.Namespace) -> int:
             if has_strong_copyleft and not has_permissive:
                 copyleft_flags.append(entry)
 
-    # Parse pnpm lockfile package list
+    # H15: Parse ONLY the `packages:` section of pnpm-lock.yaml (excluding `snapshots:`),
+    # properly supporting scoped packages (`@scope/name@version`) and deduplicating.
     npm_packages: list[dict[str, Any]] = []
+    seen_npm: set[tuple[str, str]] = set()
     pnpm_lock = DESKTOP_DIR / "pnpm-lock.yaml"
     if pnpm_lock.exists():
+        in_packages_section = False
         for line in pnpm_lock.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^  '?([^':@][^':]*)@([^':(]+)", line)
+            if not line.startswith(" ") and line.strip():
+                in_packages_section = line.strip() == "packages:"
+                continue
+            if not in_packages_section:
+                continue
+            # Top-level entry under `packages:` is indented by exactly 2 spaces
+            m = re.match(r"^  '?((?:@[^/'\":]+/)?[^@'\":]+)@([^'\":(]+)'?:", line)
             if m:
-                npm_packages.append({"ecosystem": "npm", "name": m.group(1), "version": m.group(2)})
+                pkg_name, pkg_ver = m.group(1), m.group(2)
+                key = (pkg_name, pkg_ver)
+                if key not in seen_npm:
+                    seen_npm.add(key)
+                    npm_packages.append(
+                        {
+                            "ecosystem": "npm",
+                            "name": pkg_name,
+                            "version": pkg_ver,
+                            "scoped": pkg_name.startswith("@"),
+                        }
+                    )
+    npm_packages.sort(key=lambda x: (x["name"], x["version"]))
+    scoped_npm_count = sum(1 for p in npm_packages if p["scoped"])
 
     sbom = {
-        "schema": "harborterm-sbom-v1",
+        "schema": "harborterm-sbom-v2",
         "source_commit": git_full_sha(),
         "rust_package_count": len(rust_packages),
         "npm_package_count": len(npm_packages),
+        "npm_scoped_package_count": scoped_npm_count,
         "copyleft_conflicts": copyleft_flags,
+        "npm_license_audit": "NOT_RUN (offline pnpm-lock.yaml does not embed license fields)",
+        "vulnerability_scan": "NOT_RUN (offline)",
         "rust_packages": rust_packages,
         "npm_packages": npm_packages,
     }
     sbom_path = run_dir / "sbom.json"
     sbom_path.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
 
-    ok = rc_meta == 0 and len(copyleft_flags) == 0
+    ok = rc_meta == 0 and len(copyleft_flags) == 0 and len(npm_packages) > 0 and scoped_npm_count > 0
     rec = make_evidence(
         test_id="M6-SBOM-LICENSE-AUDIT",
         result="PASS" if ok else "FAIL",
@@ -720,11 +785,18 @@ def cmd_audit(_args: argparse.Namespace) -> int:
             "cargo_metadata_exit_code": rc_meta,
             "rust_package_count": len(rust_packages),
             "npm_package_count": len(npm_packages),
+            "npm_scoped_package_count": scoped_npm_count,
             "copyleft_conflict_count": len(copyleft_flags),
+            "npm_license_audit": "NOT_RUN",
+            "vulnerability_scan": "NOT_RUN",
             "source_snapshot_sha256": sha256_file(source_snapshot),
         },
         artifacts=[str(sbom_path.relative_to(REPO_ROOT)), str(source_snapshot.relative_to(REPO_ROOT))],
-        notes=sanitize_text(err_meta) if rc_meta != 0 else "Offline Cargo + pnpm SBOM generated; zero unmitigated GPL/AGPL conflicts.",
+        notes=(
+            sanitize_text(err_meta)
+            if rc_meta != 0
+            else f"Offline Cargo ({len(rust_packages)}) + deduplicated pnpm ({len(npm_packages)}, scoped={scoped_npm_count}) SBOM generated; zero unmitigated Cargo GPL/AGPL conflicts; npm license & advisory scans remain NOT_RUN offline."
+        ),
     )
     (run_dir / "evidence.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(rec, indent=2))

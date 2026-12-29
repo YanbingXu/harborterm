@@ -141,9 +141,9 @@ async fn start(mode: Mode) -> TestServer {
     TestServer { port, key: public }
 }
 
-/// Answers every request with fixed answers and records what it was asked.
+/// Answers each request round from a queue of per-round answers and records what it was asked.
 struct Answers {
-    answers: Option<Vec<String>>,
+    rounds: Mutex<std::collections::VecDeque<Option<Vec<String>>>>,
     asked: Mutex<Vec<KbdRequest>>,
 }
 
@@ -153,24 +153,22 @@ impl KbdInteractive for Answers {
         request: &'a KbdRequest,
     ) -> Pin<Box<dyn Future<Output = KbdAnswers> + Send + 'a>> {
         self.asked.lock().unwrap().push(request.clone());
-        let a = self
-            .answers
-            .as_ref()
-            .map(|v| v.iter().map(|s| Zeroizing::new(s.clone())).collect());
+        let next = self.rounds.lock().unwrap().pop_front().flatten();
+        let a = next.map(|v| v.into_iter().map(Zeroizing::new).collect());
         Box::pin(async move { a })
     }
 }
 
-async fn connect(
+async fn connect_rounds(
     s: &TestServer,
     password: &str,
-    answers: Option<Vec<String>>,
+    rounds: Vec<Option<Vec<String>>>,
 ) -> (Result<SshSession, SshError>, Vec<KbdRequest>) {
     let dir = tempfile::tempdir().unwrap();
     let kh = FileKnownHosts::new(dir.path().join("known_hosts"));
     kh.add("127.0.0.1", s.port, &s.key).unwrap();
     let handler = Arc::new(Answers {
-        answers,
+        rounds: Mutex::new(rounds.into()),
         asked: Mutex::new(Vec::new()),
     });
     let mut opts = ConnectOptions::new(
@@ -194,18 +192,35 @@ async fn connect(
     (r, asked)
 }
 
+async fn connect(
+    s: &TestServer,
+    password: &str,
+    answers: Option<Vec<String>>,
+) -> (Result<SshSession, SshError>, Vec<KbdRequest>) {
+    connect_rounds(s, password, vec![answers]).await
+}
+
 #[tokio::test]
-async fn kbd_only_server_gets_the_password_and_asks_the_user_for_the_code() {
+async fn kbd_only_server_never_auto_replays_password_and_asks_handler_for_each_round() {
     let s = start(Mode::KbdOnly).await;
-    let (r, asked) = connect(&s, &PASSWORD, Some(vec![CODE.clone()])).await;
+    let (r, asked) = connect_rounds(
+        &s,
+        &PASSWORD,
+        vec![Some(vec![PASSWORD.clone()]), Some(vec![CODE.clone()])],
+    )
+    .await;
     let session = r.expect("authenticated");
-    // The password prompt was answered automatically; only the code was asked.
-    assert_eq!(asked.len(), 1);
+    // H01: Both the password-style prompt and verification code prompt MUST go
+    // through the explicit interactive handler; saved password is never auto-sent.
+    assert_eq!(asked.len(), 2);
     assert_eq!(asked[0].prompts.len(), 1);
-    assert_eq!(asked[0].prompts[0].text, "Verification code: ");
-    assert!(asked[0].prompts[0].echo);
-    assert_eq!(asked[0].instructions, "Enter the code from your app");
-    assert_eq!(asked[0].host, "127.0.0.1");
+    assert_eq!(asked[0].prompts[0].text, "Password: ");
+    assert!(!asked[0].prompts[0].echo);
+    assert_eq!(asked[1].prompts.len(), 1);
+    assert_eq!(asked[1].prompts[0].text, "Verification code: ");
+    assert!(asked[1].prompts[0].echo);
+    assert_eq!(asked[1].instructions, "Enter the code from your app");
+    assert_eq!(asked[1].host, "127.0.0.1");
     session.disconnect().await.unwrap();
 }
 

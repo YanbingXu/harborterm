@@ -394,6 +394,7 @@ fn close_local_pane(
 async fn connect_ssh_pane(
     window: WebviewWindow,
     profile_id: String,
+    connect_request_id: Option<String>,
     secret: Option<String>,
     jump_secret: Option<String>,
     rows: u16,
@@ -458,8 +459,9 @@ async fn connect_ssh_pane(
 
     state
         .ssh
-        .connect_pane(
+        .connect_pane_cancellable(
             &label,
+            connect_request_id.as_deref(),
             profile.host,
             profile.port,
             profile.username,
@@ -473,6 +475,17 @@ async fn connect_ssh_pane(
             frame_sink,
         )
         .await
+}
+
+#[tauri::command]
+fn cancel_ssh_connect(
+    window: WebviewWindow,
+    request_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _ = verify_main_window(&window)?;
+    state.ssh.cancel_connect(&request_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -747,17 +760,16 @@ async fn sftp_open_for_edit(
 #[tauri::command]
 async fn sftp_save_edited(
     window: WebviewWindow,
-    pane_id: u32,
-    epoch: u64,
-    edit_id: u64,
-    force_overwrite: bool,
-    state: State<'_, AppState>,
+    _pane_id: u32,
+    _epoch: u64,
+    _edit_id: u64,
+    _force_overwrite: bool,
+    _state: State<'_, AppState>,
 ) -> Result<SaveEditOutcome, String> {
-    let label = verify_main_window(&window)?.to_string();
-    state
-        .ssh
-        .sftp_save_edited(&label, pane_id, epoch, edit_id, force_overwrite)
-        .await
+    let _ = verify_main_window(&window)?;
+    // H04 (P1): Production remote-file overwrite remains locked until all M5
+    // acceptance gates pass. Local copies remain preserved for Save-As / manual upload.
+    Err("M5_OVERWRITE_DISABLED: Remote in-place overwrite is locked pending M5 verification. Use SFTP Upload / Save-As instead.".into())
 }
 
 #[tauri::command]
@@ -856,6 +868,27 @@ fn open_external_url(window: WebviewWindow, url: String) -> Result<(), String> {
 
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Truncate a UTF-8 byte slice to at most `max_bytes` without splitting a multi-byte character.
+fn truncate_utf8_boundary(bytes: &[u8], max_bytes: usize) -> &[u8] {
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let mut end = max_bytes;
+    while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+/// macOS GUI apps launched from Finder do not inherit `LANG` / `LC_CTYPE`,
+/// causing `/usr/bin/pbcopy` and `/usr/bin/pbpaste` to fall back to non-UTF-8
+/// encodings (e.g. GB18030 / MacRoman) and corrupt CJK/Unicode text.
+fn configure_utf8_locale(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env_remove("LC_ALL")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "UTF-8")
+}
+
 #[tauri::command]
 fn clipboard_write_text(window: WebviewWindow, text: String) -> Result<(), String> {
     verify_main_window(&window)?;
@@ -863,7 +896,9 @@ fn clipboard_write_text(window: WebviewWindow, text: String) -> Result<(), Strin
         return Err("CLIPBOARD_TEXT_TOO_LARGE".into());
     }
     use std::io::Write;
-    let mut child = std::process::Command::new("/usr/bin/pbcopy")
+    let mut cmd = std::process::Command::new("/usr/bin/pbcopy");
+    configure_utf8_locale(&mut cmd);
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to invoke pbcopy: {e}"))?;
@@ -882,17 +917,15 @@ fn clipboard_write_text(window: WebviewWindow, text: String) -> Result<(), Strin
 #[tauri::command]
 fn clipboard_read_text(window: WebviewWindow) -> Result<String, String> {
     verify_main_window(&window)?;
-    let output = std::process::Command::new("/usr/bin/pbpaste")
+    let mut cmd = std::process::Command::new("/usr/bin/pbpaste");
+    configure_utf8_locale(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to invoke pbpaste: {e}"))?;
     if !output.status.success() {
         return Err("pbpaste exited with error".into());
     }
-    let bytes = if output.stdout.len() > MAX_CLIPBOARD_BYTES {
-        &output.stdout[..MAX_CLIPBOARD_BYTES]
-    } else {
-        &output.stdout
-    };
+    let bytes = truncate_utf8_boundary(&output.stdout, MAX_CLIPBOARD_BYTES);
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -1070,8 +1103,13 @@ pub fn run() {
         ProfileStore::open(&data_dir.join("harborterm.sqlite"))
             .expect("failed to open HarborTerm SQLite profile store"),
     );
-    let pty = Arc::new(PtyManager::new());
-    let ssh = Arc::new(SshManager::new(data_dir.join("known_hosts")));
+    // H10: Single shared 16 MiB global in-flight flow-control budget across local PTY and SSH panes
+    let shared_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pty = Arc::new(PtyManager::with_global_budget(shared_in_flight.clone()));
+    let ssh = Arc::new(SshManager::with_global_budget(
+        data_dir.join("known_hosts"),
+        shared_in_flight,
+    ));
     let edit_root = data_dir.join("remote-edit");
 
     let pty_exit = pty.clone();
@@ -1144,6 +1182,7 @@ pub fn run() {
             ack_local_bytes,
             close_local_pane,
             connect_ssh_pane,
+            cancel_ssh_connect,
             answer_host_key,
             answer_kbd_interactive,
             write_ssh_input,

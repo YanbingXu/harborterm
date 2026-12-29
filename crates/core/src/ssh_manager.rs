@@ -223,12 +223,14 @@ struct RemoteEditSession {
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferProgressEvent {
     pub pane_id: u32,
+    pub epoch: u64,
     pub transfer_id: u64,
     pub direction: String,
     pub file_name: String,
     pub bytes_transferred: u64,
     pub total_bytes: Option<u64>,
     pub done: bool,
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +258,7 @@ struct InteractiveKbd {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<KbdAnswers>>>>,
     next_challenge: Arc<AtomicU64>,
     prompt_sink: KbdPromptSink,
+    cancel: CancellationToken,
 }
 
 impl KbdInteractive for InteractiveKbd {
@@ -263,6 +266,9 @@ impl KbdInteractive for InteractiveKbd {
         &'a self,
         request: &'a KbdRequest,
     ) -> Pin<Box<dyn Future<Output = KbdAnswers> + Send + 'a>> {
+        if self.cancel.is_cancelled() {
+            return Box::pin(async { None });
+        }
         let challenge_id = self.next_challenge.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -286,17 +292,20 @@ impl KbdInteractive for InteractiveKbd {
                 .collect(),
         });
         let pending = self.pending.clone();
+        let cancel = self.cancel.clone();
         Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(120), rx).await {
-                Ok(Ok(answers)) => answers,
-                _ => {
-                    pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&challenge_id);
-                    None
+            let res = tokio::select! {
+                _ = cancel.cancelled() => None,
+                r = tokio::time::timeout(Duration::from_secs(120), rx) => match r {
+                    Ok(Ok(answers)) => answers,
+                    _ => None,
                 }
-            }
+            };
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&challenge_id);
+            res
         })
     }
 }
@@ -305,6 +314,7 @@ struct InteractiveDecider {
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostKeyDecision>>>>,
     next_challenge: Arc<AtomicU64>,
     prompt_sink: HostKeyPromptSink,
+    cancel: CancellationToken,
 }
 
 impl HostKeyDecider for InteractiveDecider {
@@ -312,6 +322,9 @@ impl HostKeyDecider for InteractiveDecider {
         &'a self,
         info: &'a HostKeyInfo,
     ) -> Pin<Box<dyn Future<Output = HostKeyDecision> + Send + 'a>> {
+        if self.cancel.is_cancelled() {
+            return Box::pin(async { HostKeyDecision::Reject });
+        }
         let challenge_id = self.next_challenge.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -326,17 +339,20 @@ impl HostKeyDecider for InteractiveDecider {
             fingerprint: info.fingerprint.clone(),
         });
         let pending = self.pending.clone();
+        let cancel = self.cancel.clone();
         Box::pin(async move {
-            match tokio::time::timeout(Duration::from_secs(120), rx).await {
-                Ok(Ok(decision)) => decision,
-                _ => {
-                    pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&challenge_id);
-                    HostKeyDecision::Reject
+            let res = tokio::select! {
+                _ = cancel.cancelled() => HostKeyDecision::Reject,
+                r = tokio::time::timeout(Duration::from_secs(120), rx) => match r {
+                    Ok(Ok(decision)) => decision,
+                    _ => HostKeyDecision::Reject,
                 }
-            }
+            };
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&challenge_id);
+            res
         })
     }
 }
@@ -391,12 +407,16 @@ impl SshPaneSession {
     }
 }
 
+const MAX_GLOBAL_CONCURRENT_TRANSFERS: usize = 2;
+
 pub struct SshManager {
     known_hosts_path: PathBuf,
     next_pane_id: AtomicU32,
     next_challenge_id: Arc<AtomicU64>,
     next_transfer_id: AtomicU64,
     global_in_flight: Arc<AtomicUsize>,
+    transfer_semaphore: Arc<tokio::sync::Semaphore>,
+    pending_connects: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pending_host_keys: Arc<Mutex<HashMap<u64, oneshot::Sender<HostKeyDecision>>>>,
     pending_kbd: Arc<Mutex<HashMap<u64, oneshot::Sender<KbdAnswers>>>>,
     panes: Arc<Mutex<HashMap<u32, Arc<SshPaneSession>>>>,
@@ -404,15 +424,39 @@ pub struct SshManager {
 
 impl SshManager {
     pub fn new(known_hosts_path: PathBuf) -> Self {
+        Self::with_global_budget(known_hosts_path, Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub fn with_global_budget(
+        known_hosts_path: PathBuf,
+        global_in_flight: Arc<AtomicUsize>,
+    ) -> Self {
         Self {
             known_hosts_path,
             next_pane_id: AtomicU32::new(10_000),
             next_challenge_id: Arc::new(AtomicU64::new(1)),
             next_transfer_id: AtomicU64::new(1),
-            global_in_flight: Arc::new(AtomicUsize::new(0)),
+            global_in_flight,
+            transfer_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_GLOBAL_CONCURRENT_TRANSFERS,
+            )),
+            pending_connects: Arc::new(Mutex::new(HashMap::new())),
             pending_host_keys: Arc::new(Mutex::new(HashMap::new())),
             pending_kbd: Arc::new(Mutex::new(HashMap::new())),
             panes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// H07: Cancel an in-flight connection attempt (during DNS/TCP/handshake/host-key/kbd)
+    /// immediately without waiting for the 120s challenge timeout.
+    pub fn cancel_connect(&self, request_id: &str) {
+        if let Some(tok) = self
+            .pending_connects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+        {
+            tok.cancel();
         }
     }
 
@@ -464,6 +508,41 @@ impl SshManager {
         kbd_sink: Option<KbdPromptSink>,
         frame_sink: FrameSink,
     ) -> Result<SshPaneConnected, String> {
+        self.connect_pane_cancellable(
+            window_label,
+            None,
+            host,
+            port,
+            username,
+            auth,
+            jump,
+            forward_x11,
+            rows,
+            cols,
+            prompt_sink,
+            kbd_sink,
+            frame_sink,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_pane_cancellable(
+        &self,
+        window_label: &str,
+        connect_request_id: Option<&str>,
+        host: String,
+        port: u16,
+        username: String,
+        auth: Auth,
+        jump: Option<JumpHopConfig>,
+        forward_x11: bool,
+        rows: u16,
+        cols: u16,
+        prompt_sink: HostKeyPromptSink,
+        kbd_sink: Option<KbdPromptSink>,
+        frame_sink: FrameSink,
+    ) -> Result<SshPaneConnected, String> {
         {
             let panes = self.panes.lock().unwrap_or_else(|e| e.into_inner());
             let count = panes
@@ -478,24 +557,50 @@ impl SshManager {
         }
 
         if let Some(parent) = self.known_hosts_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("TRUST_STORE_UNAVAILABLE: failed to create known_hosts dir: {e}"))?;
         }
 
+        let connect_cancel = CancellationToken::new();
+        if let Some(req_id) = connect_request_id {
+            self.pending_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id.to_string(), connect_cancel.clone());
+        }
+        struct PendingConnectGuard {
+            map: Arc<Mutex<HashMap<String, CancellationToken>>>,
+            key: Option<String>,
+        }
+        impl Drop for PendingConnectGuard {
+            fn drop(&mut self) {
+                if let Some(k) = self.key.take() {
+                    self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+                }
+            }
+        }
+        let _pending_guard = PendingConnectGuard {
+            map: self.pending_connects.clone(),
+            key: connect_request_id.map(ToString::to_string),
+        };
         let decider = Arc::new(InteractiveDecider {
             pending: self.pending_host_keys.clone(),
             next_challenge: self.next_challenge_id.clone(),
             prompt_sink,
+            cancel: connect_cancel.clone(),
         });
         let known_hosts = Arc::new(FileKnownHosts::new(self.known_hosts_path.clone()));
         let mut opts = ConnectOptions::new(known_hosts, decider);
         opts.connect_timeout = Duration::from_secs(15);
         opts.timeout = Duration::from_secs(130);
-        opts.keepalive = Some(Duration::from_secs(15));
+        // P06 (H10): 5s keepalive interval (paired with keepalive_max = 3 in protocol-ssh)
+        opts.keepalive = Some(Duration::from_secs(5));
         if let Some(ksink) = kbd_sink {
             opts.kbd = Some(Arc::new(InteractiveKbd {
                 pending: self.pending_kbd.clone(),
                 next_challenge: self.next_challenge_id.clone(),
                 prompt_sink: ksink,
+                cancel: connect_cancel.clone(),
             }));
         }
 
@@ -532,33 +637,47 @@ impl SshManager {
             user: username.clone(),
         };
 
-        let (jump_session, sess) = if let Some(j) = jump {
-            let jump_domain = sanitize_trust_domain(&j.host, j.port);
-            let jump_target = Target {
-                host: j.host,
-                port: j.port,
-                user: j.username,
-            };
-            let j_sess = SshSession::connect(&jump_target, &j.auth, &opts)
-                .await
-                .map_err(|e| format!("jump host error: {}", format_ssh_error(e)))?;
-            let j_arc = Arc::new(j_sess);
-            // P1-3: Isolate ProxyJump target TrustDomain per bastion host:port
-            let scoped_kh_path = self
-                .known_hosts_path
-                .with_file_name(format!("known_hosts.via_{jump_domain}"));
-            let mut target_opts = opts.clone();
-            target_opts.known_hosts = Arc::new(FileKnownHosts::new(scoped_kh_path));
-            let target_sess = SshSession::connect_via(j_arc.clone(), &target, &auth, &target_opts)
-                .await
-                .map_err(format_ssh_error)?;
-            (Some(j_arc), target_sess)
-        } else {
-            let target_sess = SshSession::connect(&target, &auth, &opts)
-                .await
-                .map_err(format_ssh_error)?;
-            (None, target_sess)
+        let connect_fut = async {
+            if let Some(j) = jump {
+                let jump_domain = sanitize_trust_domain(&j.host, j.port);
+                let jump_target = Target {
+                    host: j.host,
+                    port: j.port,
+                    user: j.username,
+                };
+                let j_sess = SshSession::connect(&jump_target, &j.auth, &opts)
+                    .await
+                    .map_err(|e| format!("jump host error: {}", format_ssh_error(e)))?;
+                let j_arc = Arc::new(j_sess);
+                // P1-3: Isolate ProxyJump target TrustDomain per bastion host:port
+                let scoped_kh_path = self
+                    .known_hosts_path
+                    .with_file_name(format!("known_hosts.via_{jump_domain}"));
+                let mut target_opts = opts.clone();
+                target_opts.known_hosts = Arc::new(FileKnownHosts::new(scoped_kh_path));
+                let target_sess = SshSession::connect_via(j_arc.clone(), &target, &auth, &target_opts)
+                    .await
+                    .map_err(format_ssh_error)?;
+                Ok::<(Option<Arc<SshSession>>, SshSession), String>((Some(j_arc), target_sess))
+            } else {
+                let target_sess = SshSession::connect(&target, &auth, &opts)
+                    .await
+                    .map_err(format_ssh_error)?;
+                Ok((None, target_sess))
+            }
         };
+        let (jump_session, sess) = tokio::select! {
+            biased;
+            _ = connect_cancel.cancelled() => return Err("CONNECT_CANCELLED".into()),
+            res = connect_fut => res?,
+        };
+        if connect_cancel.is_cancelled() {
+            let _ = sess.disconnect().await;
+            if let Some(j) = jump_session {
+                let _ = j.disconnect().await;
+            }
+            return Err("CONNECT_CANCELLED".into());
+        }
         let session = Arc::new(sess);
 
         let shell = session
@@ -701,16 +820,10 @@ impl SshManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&pane_id)
                 {
-                    let tokens: Vec<CancellationToken> = removed
-                        .active_transfers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .drain()
-                        .map(|(_, t)| t)
-                        .collect();
-                    for t in tokens {
-                        t.cancel();
-                    }
+                    // H06: Remote shell exit/close uses the same unified teardown path
+                    // as manual close_pane (releases port forwards, target & jump sessions,
+                    // transfers, and protects unsaved local edit copies).
+                    tokio::spawn(teardown_pane_session(removed));
                 }
             }
         });
@@ -896,44 +1009,64 @@ impl SshManager {
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let upload_res = tokio::select! {
+        // H09: Enforce global concurrent transfer budget (max 2); queue cancellably.
+        let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err("TRANSFER_CANCELLED".to_string()),
-            res = sftp.upload(
-                local_path,
-                &remote_path,
-                TransferOptions {
-                    overwrite,
-                    ..TransferOptions::default()
-                },
-                &cancel,
-                move |done_bytes| {
-                    (sink_c)(TransferProgressEvent {
-                        pane_id,
-                        transfer_id,
-                        direction: "upload".into(),
-                        file_name: fname_c.clone(),
-                        bytes_transferred: done_bytes,
-                        total_bytes: total,
-                        done: false,
-                    });
-                },
-            ) => res.map_err(format_ssh_error),
+            _ = cancel.cancelled() => None,
+            p = self.transfer_semaphore.clone().acquire_owned() => p.ok(),
+        };
+        // H05: Do NOT drop sftp.upload via outer select! on cancel; let the transfer
+        // observe `cancel` cooperatively so staged temp files & handles are cleaned up
+        // and already-committed renames are never misreported as cancelled.
+        let upload_res = match permit {
+            None => Err("TRANSFER_CANCELLED".to_string()),
+            Some(_permit) => sftp
+                .upload(
+                    local_path,
+                    &remote_path,
+                    TransferOptions {
+                        overwrite,
+                        ..TransferOptions::default()
+                    },
+                    &cancel,
+                    move |done_bytes| {
+                        (sink_c)(TransferProgressEvent {
+                            pane_id,
+                            epoch,
+                            transfer_id,
+                            direction: "upload".into(),
+                            file_name: fname_c.clone(),
+                            bytes_transferred: done_bytes,
+                            total_bytes: total,
+                            done: false,
+                            outcome: "in_progress".into(),
+                        });
+                    },
+                )
+                .await
+                .map_err(format_ssh_error),
         };
         pane.active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&transfer_id);
 
+        let outcome = match &upload_res {
+            Ok(_) => "completed",
+            Err(e) if e.contains("TRANSFER_CANCELLED") || e.contains("Cancelled") => "cancelled",
+            Err(_) => "error",
+        };
         let transferred = upload_res.as_ref().copied().unwrap_or(0);
         (progress_sink)(TransferProgressEvent {
             pane_id,
+            epoch,
             transfer_id,
             direction: "upload".into(),
             file_name,
             bytes_transferred: transferred,
             total_bytes: total,
             done: true,
+            outcome: outcome.into(),
         });
         upload_res
     }
@@ -970,44 +1103,62 @@ impl SshManager {
 
         let sink_c = progress_sink.clone();
         let fname_c = file_name.clone();
-        let download_res = tokio::select! {
+        let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err("TRANSFER_CANCELLED".to_string()),
-            res = sftp.download(
-                &remote_path,
-                local_path,
-                TransferOptions {
-                    overwrite: true,
-                    ..TransferOptions::default()
-                },
-                &cancel,
-                move |done_bytes| {
-                    (sink_c)(TransferProgressEvent {
-                        pane_id,
-                        transfer_id,
-                        direction: "download".into(),
-                        file_name: fname_c.clone(),
-                        bytes_transferred: done_bytes,
-                        total_bytes: None,
-                        done: false,
-                    });
-                },
-            ) => res.map_err(format_ssh_error),
+            _ = cancel.cancelled() => None,
+            p = self.transfer_semaphore.clone().acquire_owned() => p.ok(),
+        };
+        // H05 + H09: Cooperative cancellation (preserve temp cleanup) and default
+        // overwrite=false so existing/case-colliding local files are never silently clobbered.
+        let download_res = match permit {
+            None => Err("TRANSFER_CANCELLED".to_string()),
+            Some(_permit) => sftp
+                .download(
+                    &remote_path,
+                    local_path,
+                    TransferOptions {
+                        overwrite: false,
+                        ..TransferOptions::default()
+                    },
+                    &cancel,
+                    move |done_bytes| {
+                        (sink_c)(TransferProgressEvent {
+                            pane_id,
+                            epoch,
+                            transfer_id,
+                            direction: "download".into(),
+                            file_name: fname_c.clone(),
+                            bytes_transferred: done_bytes,
+                            total_bytes: None,
+                            done: false,
+                            outcome: "in_progress".into(),
+                        });
+                    },
+                )
+                .await
+                .map_err(format_ssh_error),
         };
         pane.active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&transfer_id);
 
+        let outcome = match &download_res {
+            Ok(_) => "completed",
+            Err(e) if e.contains("TRANSFER_CANCELLED") || e.contains("Cancelled") => "cancelled",
+            Err(_) => "error",
+        };
         let transferred = download_res.as_ref().copied().unwrap_or(0);
         (progress_sink)(TransferProgressEvent {
             pane_id,
+            epoch,
             transfer_id,
             direction: "download".into(),
             file_name,
             bytes_transferred: transferred,
             total_bytes: Some(transferred),
             done: true,
+            outcome: outcome.into(),
         });
         download_res
     }
@@ -1113,7 +1264,13 @@ impl SshManager {
                 }
             })
             .collect();
-        let local_dir = edit_root.join(format!("p{pane_id}-e{epoch}-ed{edit_id}"));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        // H04: Cross-restart unique staging directory (never collides across app launches)
+        let local_dir = edit_root.join(format!("p{pane_id}-e{epoch}-ed{edit_id}-{pid}-{now_ms}"));
         std::fs::create_dir_all(&local_dir)
             .map_err(|e| format!("failed to create remote-edit staging dir: {e}"))?;
         let local_path = local_dir.join(if safe_name.is_empty() {
@@ -1218,7 +1375,7 @@ impl SshManager {
                 staged_temp,
                 reason,
             }) => {
-                // Persist recovery metadata and mark preserve_on_close=true so local copy is NEVER deleted
+                // H04: Persist recovery metadata; never silently swallow write errors
                 let recovery_path = sess.local_dir.join(format!("recovery-ed{edit_id}.json"));
                 let recovery_json = format!(
                     "{{\n  \"pane_id\": {pane_id},\n  \"epoch\": {epoch},\n  \"target\": {:?},\n  \"staged_temp\": {:?},\n  \"local_path\": {:?},\n  \"local_sha256\": {:?},\n  \"reason\": {:?}\n}}\n",
@@ -1228,7 +1385,10 @@ impl SshManager {
                     new_sha,
                     reason
                 );
-                let _ = std::fs::write(&recovery_path, recovery_json);
+                let final_reason = match std::fs::write(&recovery_path, recovery_json) {
+                    Ok(()) => reason,
+                    Err(e) => format!("{reason} (WARNING: recovery metadata write failed: {e})"),
+                };
                 if let Some(entry) = pane
                     .edits
                     .lock()
@@ -1243,7 +1403,7 @@ impl SshManager {
                     local_path: sess.local_path.to_string_lossy().to_string(),
                     local_sha256: new_sha,
                     recovery_file: recovery_path.to_string_lossy().to_string(),
-                    reason,
+                    reason: final_reason,
                 })
             }
             Err(e) => Err(format_ssh_error(e)),
@@ -1258,13 +1418,30 @@ impl SshManager {
         edit_id: u64,
     ) -> Result<(), String> {
         let pane = self.get_verified(window_label, pane_id, epoch, None)?;
-        if let Some(sess) = pane
+        let maybe = pane
             .edits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&edit_id)
-        {
-            let _ = std::fs::remove_dir_all(&sess.local_dir);
+            .remove(&edit_id);
+        if let Some(sess) = maybe {
+            if sess.preserve_on_close {
+                // H04/H12-B: Do not silently delete CommitOutcomeUnknown recovery copies
+                pane.edits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(edit_id, sess);
+                return Err("RECOVERY_COPY_PROTECTED: inspect recovery file before removing".into());
+            }
+            if sess.local_dir.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&sess.local_dir) {
+                    // H12-B: Restore entry and report cleanup failure instead of swallowing
+                    pane.edits
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(edit_id, sess);
+                    return Err(format!("DISCARD_CLEANUP_FAILED: {e}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1311,62 +1488,7 @@ impl SshManager {
             panes.remove(&pane_id)
         };
         if let Some(pane) = maybe {
-            let tokens: Vec<CancellationToken> = pane
-                .active_transfers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, t)| t)
-                .collect();
-            for t in tokens {
-                t.cancel();
-            }
-            let fwd_tokens: Vec<CancellationToken> = pane
-                .forwards
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, f)| f.cancel)
-                .collect();
-            for t in fwd_tokens {
-                t.cancel();
-            }
-            pane.cancel.cancel();
-            {
-                let mut st = pane.flow.lock().unwrap_or_else(|e| e.into_inner());
-                st.on_close();
-            }
-            pane.ack_notify.notify_waiters();
-            // P07: Unified 5-second total close deadline across writer, target session, and jump tunnel
-            let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                let _ = pane.writer.close().await;
-                let _ = pane.session.disconnect().await;
-                if let Some(jump) = &pane.jump_session {
-                    let _ = jump.disconnect().await;
-                }
-            })
-            .await;
-
-            // Only remove clean, saved local edit copies; NEVER delete unsaved local edits
-            // or CommitOutcomeUnknown recovery copies on pane close.
-            let sessions: Vec<RemoteEditSession> = pane
-                .edits
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, s)| s)
-                .collect();
-            for sess in sessions {
-                if sess.preserve_on_close {
-                    continue;
-                }
-                let is_clean = std::fs::read(&sess.local_path)
-                    .map(|b| sha256_bytes_hex(&b) == sess.last_sha256)
-                    .unwrap_or(true);
-                if is_clean {
-                    let _ = std::fs::remove_dir_all(&sess.local_dir);
-                }
-            }
+            teardown_pane_session(pane).await;
         }
     }
 
@@ -1538,15 +1660,92 @@ impl SshManager {
     }
 
     pub async fn close_all(&self) {
-        let ids: Vec<u32> = self
+        // Cancel all pending connection attempts immediately
+        let pending_tokens: Vec<CancellationToken> = self
+            .pending_connects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, t)| t)
+            .collect();
+        for t in pending_tokens {
+            t.cancel();
+        }
+        // H06 + H10: Drain all panes and tear them down concurrently within a unified 5s cap
+        let panes: Vec<Arc<SshPaneSession>> = self
             .panes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
+            .drain()
+            .map(|(_, p)| p)
             .collect();
-        for id in ids {
-            self.close_pane(None, id).await;
+        let mut set = tokio::task::JoinSet::new();
+        for pane in panes {
+            set.spawn(teardown_pane_session(pane));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+    }
+}
+
+/// H06 + H04: Unified idempotent teardown for manual close, remote shell exit, and app exit.
+async fn teardown_pane_session(pane: Arc<SshPaneSession>) {
+    let tokens: Vec<CancellationToken> = pane
+        .active_transfers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, t)| t)
+        .collect();
+    for t in tokens {
+        t.cancel();
+    }
+    let fwd_tokens: Vec<CancellationToken> = pane
+        .forwards
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, f)| f.cancel)
+        .collect();
+    for t in fwd_tokens {
+        t.cancel();
+    }
+    pane.cancel.cancel();
+    {
+        let mut st = pane.flow.lock().unwrap_or_else(|e| e.into_inner());
+        st.on_close();
+    }
+    pane.ack_notify.notify_waiters();
+
+    // P07: Unified 5-second total close deadline across writer, target session, and jump tunnel
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = pane.writer.close().await;
+        let _ = pane.session.disconnect().await;
+        if let Some(jump) = &pane.jump_session {
+            let _ = jump.disconnect().await;
+        }
+    })
+    .await;
+
+    // H04: Only remove verified-clean local edit copies; if reading fails, treat as dirty and preserve!
+    let sessions: Vec<RemoteEditSession> = pane
+        .edits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, s)| s)
+        .collect();
+    for sess in sessions {
+        if sess.preserve_on_close {
+            continue;
+        }
+        let is_clean = std::fs::read(&sess.local_path)
+            .map(|b| sha256_bytes_hex(&b) == sess.last_sha256)
+            .unwrap_or(false);
+        if is_clean {
+            let _ = std::fs::remove_dir_all(&sess.local_dir);
         }
     }
 }

@@ -32,7 +32,6 @@ import {
   updateSplitRatio,
 } from "./splitTree";
 import {
-  CommandInputTracker,
   HistoryEntry,
   loadHistory,
   loadSnippets,
@@ -44,7 +43,6 @@ import {
 import { HistoryDrawer } from "./HistoryDrawer";
 import { CommandPalette, PaletteAction, PaletteProfile } from "./CommandPalette";
 import {
-  IconBroadcast,
   IconClose,
   IconDownload,
   IconEdit,
@@ -549,10 +547,13 @@ export function App() {
   const [connectJumpSecret, setConnectJumpSecret] = useState("");
   const [saveToKeychain, setSaveToKeychain] = useState(false);
 
-  // Host key verification modal (B01) & Keyboard-interactive / OTP modal (B08/B09)
-  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPrompt | null>(null);
-  const [kbdChallenge, setKbdChallenge] = useState<KbdChallenge | null>(null);
+  // H07: Queued host key verification & keyboard-interactive challenges so
+  // concurrent connection prompts never overwrite one another.
+  const [hostKeyQueue, setHostKeyQueue] = useState<HostKeyPrompt[]>([]);
+  const [kbdQueue, setKbdQueue] = useState<KbdChallenge[]>([]);
   const [kbdAnswers, setKbdAnswers] = useState<string[]>([]);
+  const hostKeyPrompt = hostKeyQueue[0] ?? null;
+  const kbdChallenge = kbdQueue[0] ?? null;
 
   // P0-3: SFTP modal freezes full connection & entry identity at open time
   const [sftpAction, setSftpAction] = useState<
@@ -610,7 +611,6 @@ export function App() {
   const [tunnelRemotePort, setTunnelRemotePort] = useState("8888");
   const [tunnelError, setTunnelError] = useState<string | null>(null);
   const prevResourceSampleRef = useRef<{ key: string; sample: RemoteResourceSample } | null>(null);
-  const commandTrackerRef = useRef<CommandInputTracker>(new CommandInputTracker());
 
   // P0-3: Per-(paneId, epoch) isolated SFTP state + latest request sequence per pane
   const [sftpByPane, setSftpByPane] = useState<Record<string, SftpPaneState>>({});
@@ -774,36 +774,12 @@ export function App() {
     }
   }, [controller, startupCommands, statsMap, tabs]);
 
-  // Multi-Exec Broadcast Input + Command History Recording
-  userInputCallbackRef.current = (uiPaneId: string, data: string) => {
-    const completed = commandTrackerRef.current.feed(uiPaneId, data);
-    if (completed.length > 0) {
-      const ownerTab = tabs.find((t) => collectPanes(t.root).some((p) => p.id === uiPaneId));
-      const st = statsMap[uiPaneId];
-      const sessionKey =
-        st?.kind === "ssh" && st.sshInfo
-          ? `${st.sshInfo.username}@${st.sshInfo.host}:${st.sshInfo.port}`
-          : "local";
-      const sessionTitle = ownerTab?.title ?? sessionKey;
-      setHistoryEntries((prev) => {
-        let next = prev;
-        for (const cmd of completed) {
-          next = recordHistoryCommand(next, cmd, sessionKey, sessionTitle);
-        }
-        return next;
-      });
-    }
-    const tab = tabs.find((t) => collectPanes(t.root).some((p) => p.id === uiPaneId));
-    if (tab && broadcastByTab[tab.id]) {
-      const peers = collectPanes(tab.root);
-      if (peers.length > 1) {
-        for (const peer of peers) {
-          if (peer.id !== uiPaneId) {
-            controller.sendRawInput(peer.id, data);
-          }
-        }
-      }
-    }
+  // H02 (P0 Security): Raw terminal keystrokes must NEVER be passively
+  // recorded into localStorage history or broadcast across split panes because
+  // hidden-echo prompts (sudo, nested ssh, OTP, passphrases) are
+  // indistinguishable from normal commands at the frontend onData layer.
+  userInputCallbackRef.current = (_uiPaneId: string, _data: string) => {
+    // Intentionally disabled in V1 per SECURITY.md & PRODUCT.md.
   };
 
   rightClickPasteRef.current = (uiPaneId: string) => {
@@ -948,11 +924,15 @@ export function App() {
   // Listen to backend host-key, keyboard-interactive/OTP & transfer progress events
   useEffect(() => {
     const unlistenHk = listen<HostKeyPrompt>("harborterm://host-key-prompt", (ev) => {
-      setHostKeyPrompt(ev.payload);
+      setHostKeyQueue((prev) => [...prev, ev.payload]);
     });
     const unlistenKbd = listen<KbdChallenge>("harborterm://kbd-prompt", (ev) => {
-      setKbdChallenge(ev.payload);
-      setKbdAnswers(ev.payload.prompts.map(() => ""));
+      setKbdQueue((prev) => {
+        if (prev.length === 0) {
+          setKbdAnswers(ev.payload.prompts.map(() => ""));
+        }
+        return [...prev, ev.payload];
+      });
     });
     const unlistenTx = listen<TransferProgressEvent>("harborterm://transfer-progress", (ev) => {
       const item = ev.payload;
@@ -976,14 +956,16 @@ export function App() {
     };
   }, []);
 
-  // P0-3: Per-(paneId, epoch) SFTP listing with monotonic sequence guard discarding stale responses
+  // P0-3 & H14: Per-(paneId, epoch) SFTP listing with monotonic sequence guard.
+  // Explicitly distinguishes "ok" | "stale" | "error" so discarded out-of-order
+  // responses never pause OSC 7 follow or overwrite newer state.
   const loadSftpDir = useCallback(
     async (
       backendPaneId: number,
       epoch: number,
       dir: string,
       options?: { silentError?: boolean; pauseFollow?: boolean }
-    ) => {
+    ): Promise<"ok" | "stale" | "error"> => {
       const key = sftpKeyOf(backendPaneId, epoch);
       const reqSeq = (sftpSeqByPaneRef.current[key] ?? 0) + 1;
       sftpSeqByPaneRef.current[key] = reqSeq;
@@ -1003,7 +985,7 @@ export function App() {
           remoteDir: dir,
         });
         if (sftpSeqByPaneRef.current[key] !== reqSeq) {
-          return false; // Discard stale out-of-order response
+          return "stale"; // Discard stale out-of-order response
         }
         updateSftpState(key, (prev) => ({
           ...prev,
@@ -1014,23 +996,23 @@ export function App() {
           error: null,
           initialized: true,
         }));
-        return true;
+        return "ok";
       } catch (e) {
         if (sftpSeqByPaneRef.current[key] !== reqSeq) {
-          return false;
+          return "stale";
         }
         updateSftpState(key, (prev) => ({
           ...prev,
           loading: false,
           error: options?.silentError ? prev.error : String(e),
         }));
-        return false;
+        return "error";
       }
     },
     [updateSftpState]
   );
 
-  // P1-2: Strict OSC 7 host verification & per-pane isolation
+  // P1-2 & H14: Strict OSC 7 host verification & per-pane isolation
   osc7CallbackRef.current = (uiPaneId: string, oscHost: string, oscPath: string) => {
     const st = statsMap[uiPaneId];
     if (!st || st.kind !== "ssh" || st.backendPaneId <= 0 || !st.sshInfo?.sftpReady) return;
@@ -1047,11 +1029,12 @@ export function App() {
       return;
     }
     if (oscPath === paneSftp.path) return;
-    void loadSftpDir(st.backendPaneId, st.epoch, oscPath, { silentError: true }).then((ok) => {
+    void loadSftpDir(st.backendPaneId, st.epoch, oscPath, { silentError: true }).then((status) => {
+      if (status === "stale") return;
       updateSftpState(key, (prev) => ({
         ...prev,
-        follow: ok ? prev.follow : false,
-        followStatus: ok ? `OSC 7: ${oscPath}` : "Paused (OSC 7 path unreadable)",
+        follow: status === "ok" ? prev.follow : false,
+        followStatus: status === "ok" ? `OSC 7: ${oscPath}` : "Paused (OSC 7 path unreadable)",
       }));
     });
   };
@@ -1349,10 +1332,10 @@ export function App() {
   }, [activePaneId, controller]);
 
   const toggleActiveTabBroadcast = useCallback(() => {
-    if (!activeTab) return;
-    if (countPanes(activeTab.root) <= 1) return;
-    setBroadcastByTab((prev) => ({ ...prev, [activeTab.id]: !prev[activeTab.id] }));
-  }, [activeTab]);
+    // H02 (P0): Cross-pane raw keystroke broadcast is disabled in V1 to prevent
+    // leaking hidden-echo credentials to non-target panes.
+    setBroadcastByTab({});
+  }, []);
 
   const switchRelativeTab = useCallback(
     (delta: number) => {
@@ -1482,9 +1465,6 @@ export function App() {
       } else if (e.shiftKey && lower === "h") {
         e.preventDefault();
         setHistoryDrawerOpen((v) => !v);
-      } else if (e.shiftKey && lower === "i") {
-        e.preventDefault();
-        toggleActiveTabBroadcast();
       } else if (e.shiftKey && (e.key === "[" || e.key === "{")) {
         e.preventDefault();
         switchRelativeTab(-1);
@@ -1663,17 +1643,20 @@ export function App() {
   const handleAnswerHostKey = async (answer: "accept_and_save" | "accept_once" | "reject") => {
     if (!hostKeyPrompt) return;
     const cid = hostKeyPrompt.challenge_id;
-    setHostKeyPrompt(null);
-    await invoke("answer_host_key", { challengeId: cid, answer });
+    setHostKeyQueue((prev) => prev.slice(1));
+    await invoke("answer_host_key", { challengeId: cid, answer }).catch(() => {});
   };
 
   const handleAnswerKbd = async (submit: boolean) => {
     if (!kbdChallenge) return;
     const cid = kbdChallenge.challenge_id;
     const ans = submit ? kbdAnswers : null;
-    setKbdChallenge(null);
-    setKbdAnswers([]);
-    await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans });
+    setKbdQueue((prev) => {
+      const rest = prev.slice(1);
+      setKbdAnswers(rest[0] ? rest[0].prompts.map(() => "") : []);
+      return rest;
+    });
+    await invoke("answer_kbd_interactive", { challengeId: cid, answers: ans }).catch(() => {});
   };
 
   const handleOpenForEdit = async (entry: RemoteEntry) => {
@@ -1725,7 +1708,8 @@ export function App() {
       }
     } catch (e) {
       const msg = String(e);
-      if (!forceOverwrite && msg.includes("REMOTE_MODIFIED_CONFLICT")) {
+      // H14: Match exact structured error code prefix instead of loose substring
+      if (!forceOverwrite && msg.startsWith("REMOTE_MODIFIED_CONFLICT:")) {
         setEditConflict({ handle, message: msg });
       } else {
         updateSftpState(key, (prev) => ({ ...prev, error: msg }));
@@ -1734,12 +1718,27 @@ export function App() {
   };
 
   const handleDiscardEdit = async (handle: RemoteEditHandle) => {
-    setActiveEdits((prev) => prev.filter((e) => e.edit_id !== handle.edit_id));
-    await invoke("sftp_discard_edit", {
-      paneId: handle.pane_id,
-      epoch: handle.epoch,
-      editId: handle.edit_id,
-    }).catch(() => {});
+    const key = sftpKeyOf(handle.pane_id, handle.epoch);
+    try {
+      await invoke("sftp_discard_edit", {
+        paneId: handle.pane_id,
+        epoch: handle.epoch,
+        editId: handle.edit_id,
+      });
+      // H12-B: Remove only after backend confirms cleanup, matching the full (pane_id, epoch, edit_id) tuple
+      setActiveEdits((prev) =>
+        prev.filter(
+          (e) =>
+            !(
+              e.pane_id === handle.pane_id &&
+              e.epoch === handle.epoch &&
+              e.edit_id === handle.edit_id
+            )
+        )
+      );
+    } catch (e) {
+      updateSftpState(key, (prev) => ({ ...prev, error: String(e) }));
+    }
   };
 
   // P0-3: Execute mkdir/rename/delete strictly against the frozen (paneId, epoch, remoteDir)
@@ -1990,16 +1989,6 @@ export function App() {
       shortcut: "⇧⌘H",
       run: () => setHistoryDrawerOpen((v) => !v),
     },
-    ...(activeTabPaneCount > 1
-      ? [
-          {
-            id: "broadcast",
-            label: activeTabBroadcast ? "关闭多窗格同步输入" : "开启多窗格同步输入 (Multi-Exec)",
-            shortcut: "⇧⌘I",
-            run: toggleActiveTabBroadcast,
-          },
-        ]
-      : []),
     {
       id: "toggle-sidebar",
       label: sidebarOpen ? "隐藏左侧边栏" : "显示左侧边栏",
@@ -2131,19 +2120,6 @@ export function App() {
           >
             <IconSplitV size={15} />
           </button>
-          {activeTabPaneCount > 1 && (
-            <button
-              className={`tb-icon-btn ${activeTabBroadcast ? "broadcast-on" : ""}`}
-              onClick={toggleActiveTabBroadcast}
-              title={
-                activeTabBroadcast
-                  ? "多窗格同步输入已开启 — 点击关闭 (⇧⌘I)"
-                  : "开启多窗格同步输入 Multi-Exec (⇧⌘I)"
-              }
-            >
-              <IconBroadcast size={15} />
-            </button>
-          )}
           <button
             className={`tb-icon-btn ${historyDrawerOpen ? "active" : ""}`}
             onClick={() => setHistoryDrawerOpen((v) => !v)}
@@ -3488,18 +3464,19 @@ export function App() {
                 Enable WebGL GPU Renderer (Current Pane · Advanced)
               </label>
 
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.remoteEditExplicitOverwrite}
-                  onChange={(e) =>
-                    setSettings((prev) => ({
-                      ...prev,
-                      remoteEditExplicitOverwrite: e.target.checked,
-                    }))
-                  }
-                />
-                Enable Remote Edit &amp; Explicit Atomic Save Back (M5)
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12,
+                  opacity: 0.55,
+                  cursor: "not-allowed",
+                }}
+                title="H04: 原文件覆盖在 M5 全部验收通过前强制锁定"
+              >
+                <input type="checkbox" checked={false} disabled />
+                Enable Remote Edit &amp; Explicit Atomic Save Back (Locked · Pending M5)
               </label>
             </div>
             <div className="modal-actions">

@@ -75,9 +75,15 @@ impl Default for PtyManager {
 
 impl PtyManager {
     pub fn new() -> Self {
+        Self::with_global_budget(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// H10: Share a single global in-flight byte counter with `SshManager`
+    /// so mixed local + SSH workloads obey the app-wide 16 MiB budget.
+    pub fn with_global_budget(global_in_flight: Arc<AtomicUsize>) -> Self {
         Self {
             next_pane_id: AtomicU32::new(1),
-            global_in_flight: Arc::new(AtomicUsize::new(0)),
+            global_in_flight,
             panes: Arc::new(Mutex::new(HashMap::new())),
         }
     }

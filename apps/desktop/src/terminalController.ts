@@ -93,6 +93,7 @@ export interface PaneStats {
 interface ManagedPane {
   uiPaneId: string;
   kind: PaneKind;
+  connectRequestId?: string;
   backendPaneId: number;
   epoch: number;
   streamGeneration: number;
@@ -137,28 +138,8 @@ export function parseOsc7Uri(raw: string): { host: string; path: string } | null
   }
 }
 
-const ANSI_SPLIT_RE = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
-const LOG_ERROR_RE = /\b(ERROR|FATAL|FAILED|PANIC|CRITICAL)\b/g;
-const LOG_WARN_RE = /\b(WARN|WARNING)\b/g;
 const LINK_TOKEN_RE =
   /(https?:\/\/[^\s"'<>)\]]+)|((?:^|[\s:'"(=])(\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]*))/g;
-
-function highlightPlainLogText(text: string): string {
-  const segments = text.split(ANSI_SPLIT_RE);
-  let changed = false;
-  for (let i = 0; i < segments.length; i += 2) {
-    const seg = segments[i];
-    if (!seg) continue;
-    const next = seg
-      .replace(LOG_ERROR_RE, "\x1b[1;31m$1\x1b[0m")
-      .replace(LOG_WARN_RE, "\x1b[33m$1\x1b[0m");
-    if (next !== seg) {
-      segments[i] = next;
-      changed = true;
-    }
-  }
-  return changed ? segments.join("") : text;
-}
 
 export class TerminalController {
   private panes = new Map<string, ManagedPane>();
@@ -178,7 +159,6 @@ export class TerminalController {
   private onLinkActivate?: (uiPaneId: string, kind: "url" | "path", value: string) => void;
   private copyOnSelect = false;
   private rightClickPaste = false;
-  private logHighlight = true;
 
   constructor(
     onStatsChange?: (uiPaneId: string, stats: PaneStats) => void,
@@ -201,7 +181,7 @@ export class TerminalController {
   }): void {
     this.copyOnSelect = opts.copyOnSelect;
     this.rightClickPaste = opts.rightClickPaste;
-    this.logHighlight = opts.logHighlight;
+    void opts.logHighlight;
   }
 
   clearTerminal(uiPaneId: string): void {
@@ -468,26 +448,10 @@ export class TerminalController {
       const payload = new Uint8Array(rawBuffer, FRAME_HEADER_LEN);
       managed.receivedBytes += payload.byteLength;
 
-      let writeTarget: Uint8Array | string = payload;
-      if (
-        this.logHighlight &&
-        payload.byteLength > 4 &&
-        managed.term.buffer.active.type === "normal"
-      ) {
-        const decoded = managed.decoder.decode(payload, { stream: true });
-        if (
-          decoded.includes("ERROR") ||
-          decoded.includes("WARN") ||
-          decoded.includes("FAILED") ||
-          decoded.includes("FATAL") ||
-          decoded.includes("PANIC") ||
-          decoded.includes("CRITICAL")
-        ) {
-          writeTarget = highlightPlainLogText(decoded);
-        }
-      }
-
-      managed.term.write(writeTarget, () => {
+      // H08: Always pass raw Uint8Array bytes straight into xterm.js's single
+      // UTF-8/VT parser without mutating the byte stream, preserving cross-frame
+      // multi-byte UTF-8, Emoji, ANSI SGR, and OSC 7 sequences.
+      managed.term.write(payload, () => {
         if (managed.disposed) return;
         managed.parsedBytes += payload.byteLength;
         if (byteOffsetEnd > managed.pendingAckOffset) {
@@ -526,14 +490,18 @@ export class TerminalController {
         delete sshSpec.jump_secret;
 
         term.writeln(`\x1b[36mConnecting to ${sshSpec.displayLabel}...\x1b[0m`);
+        const reqId = `conn-${uiPaneId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        managed.connectRequestId = reqId;
         const connected = await invoke<SshPaneConnected>("connect_ssh_pane", {
           profileId: sshSpec.profile_id,
+          connectRequestId: reqId,
           secret: oneShotSecret,
           jumpSecret: oneShotJumpSecret,
           rows: term.rows || 24,
           cols: term.cols || 80,
           onFrame,
         });
+        managed.connectRequestId = undefined;
         if (managed.disposed) {
           void invoke("close_ssh_pane", { paneId: connected.pane_id });
           return;
@@ -749,6 +717,9 @@ export class TerminalController {
     if (pane.backendPaneId > 0) {
       const closeCmd = pane.kind === "local" ? "close_local_pane" : "close_ssh_pane";
       void invoke(closeCmd, { paneId: pane.backendPaneId });
+    } else if (pane.kind === "ssh" && pane.connectRequestId) {
+      // H07: Cancel in-flight SSH connect/handshake/challenge immediately
+      void invoke("cancel_ssh_connect", { requestId: pane.connectRequestId }).catch(() => {});
     }
   }
 

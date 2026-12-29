@@ -24,6 +24,7 @@
     "allow-ack-local-bytes",
     "allow-close-local-pane",
     "allow-connect-ssh-pane",
+    "allow-cancel-ssh-connect",
     "allow-answer-host-key",
     "allow-answer-kbd-interactive",
     "allow-write-ssh-input",

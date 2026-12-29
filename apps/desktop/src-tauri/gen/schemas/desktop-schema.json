@@ -201,6 +201,12 @@
           "markdownDescription": "Enables the answer_kbd_interactive command without any pre-configured scope."
         },
         {
+          "description": "Enables the cancel_ssh_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-ssh-connect",
+          "markdownDescription": "Enables the cancel_ssh_connect command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clipboard_read_text command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clipboard-read-text",
@@ -445,6 +451,12 @@
           "type": "string",
           "const": "deny-answer-kbd-interactive",
           "markdownDescription": "Denies the answer_kbd_interactive command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_ssh_connect command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-ssh-connect",
+          "markdownDescription": "Denies the cancel_ssh_connect command without any pre-configured scope."
         },
         {
           "description": "Denies the clipboard_read_text command without any pre-configured scope.",

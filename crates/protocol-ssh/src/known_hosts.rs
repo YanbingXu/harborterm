@@ -90,13 +90,17 @@ impl FileKnownHosts {
 }
 
 fn read(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, SshError> {
-    if !path.exists() {
+    // H03: Open the trust store directly first. Only an explicit NotFound may
+    // be treated as an empty first-connection store; permission denied,
+    // directory-as-file, or I/O errors MUST fail closed with
+    // TRUST_STORE_UNAVAILABLE instead of falling back to Unknown.
+    let Some(file_lines) = lines(path)? else {
         return Ok(Vec::new());
-    }
+    };
     // russh knows no markers and splits at spaces only: with a tab after
     // `@cert-authority` it would take a CA's key for the host's own. Lines
     // are counted its way, without comments.
-    let marked: HashSet<usize> = lines(path)?
+    let marked: HashSet<usize> = file_lines
         .iter()
         .filter(|l| !l.starts_with('#'))
         .enumerate()
@@ -110,22 +114,26 @@ fn read(path: &Path, host: &str, port: u16) -> Result<Vec<PublicKey>, SshError> 
                 .map(|(_, k)| k)
                 .collect()
         })
-        .map_err(|e| SshError::KnownHosts(e.to_string()))
+        .map_err(|e| SshError::KnownHosts(format!("TRUST_STORE_UNAVAILABLE: {e}")))
 }
 
-/// The lines of a known_hosts file; none if it cannot be opened, as in
-/// OpenSSH.
-fn lines(path: &Path) -> Result<Vec<String>, SshError> {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(Vec::new());
+/// The lines of a known_hosts file; `Ok(None)` ONLY when the file does not
+/// exist yet. Any other open/read error returns `Err(TRUST_STORE_UNAVAILABLE)`.
+fn lines(path: &Path) -> Result<Option<Vec<String>>, SshError> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SshError::KnownHosts(format!("TRUST_STORE_UNAVAILABLE: {e}"))),
     };
     let mut content = Vec::new();
     file.read_to_end(&mut content)
-        .map_err(|e| SshError::KnownHosts(e.to_string()))?;
-    Ok(content
-        .split(|b| *b == b'\n')
-        .map(|l| String::from_utf8_lossy(l).into_owned())
-        .collect())
+        .map_err(|e| SshError::KnownHosts(format!("TRUST_STORE_UNAVAILABLE: {e}")))?;
+    Ok(Some(
+        content
+            .split(|b| *b == b'\n')
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .collect(),
+    ))
 }
 
 /// The host field of a line that revokes `key`: `@revoked hosts type key`.
@@ -227,7 +235,10 @@ impl KnownHostsStore for FileKnownHosts {
         let host = host.to_ascii_lowercase();
         let name = host_pattern(&host, port);
         for path in std::iter::once(&self.path).chain(&self.read_only) {
-            for line in lines(path)? {
+            let Some(file_lines) = lines(path)? else {
+                continue;
+            };
+            for line in file_lines {
                 let Some(hosts) = revoked_hosts(&line, key) else {
                     continue;
                 };
@@ -569,5 +580,39 @@ mod tests {
         );
         s.add("other.test", 22, &ed25519()).unwrap();
         assert_eq!(std::fs::read(&user_file).unwrap(), before);
+    }
+
+    #[test]
+    fn unreadable_or_directory_trust_store_fails_closed_instead_of_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = ed25519();
+
+        // Case 1: path points to a directory rather than a regular file
+        let dir_as_store = dir.path().join("known_hosts_dir");
+        std::fs::create_dir(&dir_as_store).unwrap();
+        let s_dir = FileKnownHosts::new(&dir_as_store);
+        let err = s_dir.status("example.test", 22, &k).unwrap_err();
+        assert!(
+            matches!(&err, SshError::KnownHosts(msg) if msg.contains("TRUST_STORE_UNAVAILABLE")),
+            "expected TRUST_STORE_UNAVAILABLE for directory store, got {err:?}"
+        );
+
+        // Case 2: permission denied on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked_known_hosts");
+            learn_known_hosts_path("example.test", 22, &k, &locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let s_locked = FileKnownHosts::new(&locked);
+            let res = s_locked.status("example.test", 22, &k);
+            // Restore permissions before asserting so tempdir cleanup succeeds
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600));
+            let err = res.unwrap_err();
+            assert!(
+                matches!(&err, SshError::KnownHosts(msg) if msg.contains("TRUST_STORE_UNAVAILABLE")),
+                "expected TRUST_STORE_UNAVAILABLE for unreadable store, got {err:?}"
+            );
+        }
     }
 }

@@ -17,6 +17,7 @@ fn main() {
             "ack_local_bytes",
             "close_local_pane",
             "connect_ssh_pane",
+            "cancel_ssh_connect",
             "answer_host_key",
             "answer_kbd_interactive",
             "write_ssh_input",
