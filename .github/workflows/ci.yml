@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: macOS 15 Unit & Build Check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install
+
+      - name: Typecheck & build frontend
+        run: pnpm --dir apps/desktop build
+
+      - name: Run harborterm-core unit tests
+        run: cargo test --release -p harborterm-core --lib
+
+      - name: Check desktop Tauri crate
+        run: cargo check -p harborterm-desktop

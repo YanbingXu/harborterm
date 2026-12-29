@@ -199,7 +199,7 @@
             },
             {
               "command": [
-                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "$HOME/.cargo/bin/cargo",
                 "build",
                 "--locked",
                 "--manifest-path",
@@ -334,7 +334,7 @@
             },
             {
               "command": [
-                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "$HOME/.cargo/bin/cargo",
                 "build",
                 "--locked",
                 "-p",
@@ -389,7 +389,7 @@
           "steps": [
             {
               "command": [
-                "/Users/yanbing.xu/.cargo/bin/cargo",
+                "$HOME/.cargo/bin/cargo",
                 "test",
                 "--locked",
                 "-p",
@@ -455,7 +455,7 @@
             },
             {
               "command": [
-                "/Users/yanbing.xu/Desktop/mobaxterm-mac/.artifacts/research/sources/nimbusterm-bca25005e206/.build/release/NimbusCoreSelfTest"
+                "<repo>/.artifacts/research/sources/nimbusterm-bca25005e206/.build/release/NimbusCoreSelfTest"
               ],
               "exit_code": 0,
               "elapsed_seconds": 0.554,
