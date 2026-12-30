@@ -1,8 +1,8 @@
 # HarborTerm 修订版阶段迭代路线图（Roadmap）
 
-- **最后更新**：2026-12-29
-- **对齐提交**：`db2e418`（已推送至 `origin/main`）
-- **修订依据**：经独立只读审查（Codex `gpt-6.1-sol`）复核后，严格对齐 [AGENTS.md](../AGENTS.md)（禁止越界抢跑、先契约后代码）、[PRODUCT.md](../PRODUCT.md)、[SECURITY.md](../SECURITY.md) 与 [acceptance/manifest.yaml](../acceptance/manifest.yaml)。
+- **最后更新**：2026-12-30
+- **对齐提交**：`6220100`（已推送至 `origin/main`）
+- **修订依据**：经两轮独立只读审查（Codex `gpt-6.1-sol` 与 `gpt-6.3-astra` H01–H15）复核后，严格对齐 [AGENTS.md](../AGENTS.md)（禁止越界抢跑、先契约后代码）、[PRODUCT.md](../PRODUCT.md)、[SECURITY.md](../SECURITY.md) 与 [acceptance/manifest.yaml](../acceptance/manifest.yaml)。
 
 > **重要原则**：以下四阶段是对 `M0–M6` 的工作组织方式，**绝不替代或放宽** [acceptance/manifest.yaml](../acceptance/manifest.yaml) 中的任何必选门禁。
 
@@ -17,13 +17,16 @@
    - `ssh_manager.rs` 已改为有界多代 `EntryId` 快照队列（保留最近 4 代），乱序 `sftp_list` 不再清空可见目录项映射。
 3. **残余 P1：OSC 7 严格对齐 `contracts/files.md`** — **✅ 已加固**
    - 收紧空 host（仅限回环）与 FQDN 校验，不匹配或目录不可读时自动暂停 `follow` 态，要求用户显式恢复。
-4. **残余 P1：传输与关闭预算闭环** — **✅ 已加固**
-   - 取消令牌已通过 `tokio::select!` 覆盖传输全生命周期，失败/取消均发送 `done: true` 终态进度事件；`close_pane` 收敛为统一 5 秒总 deadline。
-5. **残余 P1：安全加固** — **部分已加固，剩余待补**
-   - ✅ `build.rs` 已显式配置 `AppManifest::commands`；
-   - ✅ 文件 `grant_id` 已绑定 `window_label`、5 分钟 TTL 与不可预测标识；
-   - ✅ `ProxyJump` `TrustDomain` 已升级为 SHA-256 无碰撞规范编码；
-   - ⏳ 真实 OpenSSH 集成测试仍需在后续阶段完全隔离宿主机 `$USER` `HOME` 环境。
+4. **残余 P1：传输与关闭预算闭环** — **✅ 已加固（H05 / H06 / H07 / H10）**
+   - 上传/下载改为协作式取消（避免外层 `select!` drop 跳过临时文件清理或误报终态），进度事件绑定 `epoch` 与终态 `outcome`；
+   - 远端 Shell 退出、手动关闭与应用退出统一收口到幂等 `teardown_pane_session`（`close_all` 并发回收，5s 总上限）；
+   - `PtyManager` 与 `SshManager` 共享全应用唯一 16 MiB 流控预算；SSH keepalive 设为 `5s × 3`；新增 `cancel_ssh_connect` 支持连接/挑战阶段即时取消。
+5. **残余 P1 / P0 安全加固（Codex H01–H15）** — **✅ 核心代码已加固，独立隔离矩阵待补**
+   - ✅ `H01`：移除 keyboard-interactive 按提示文本自动复用密码；
+   - ✅ `H02`：移除 `onData` 被动采集与 V1 跨窗格广播，改为本地 zsh 无侵入 `preexec` + 远端 opt-in `OSC 633` + 内存隔离 + 填入控制字符防注入；
+   - ✅ `H03`：Host Key 信任库不可读一律 Fail-Closed 返回 `TRUST_STORE_UNAVAILABLE`；
+   - ✅ `H04` / `H08` / `H09` / `H11` / `H12` / `H13` / `H14` / `H15`：锁定 M5 原件覆盖、停用改写字节流的日志着色、SFTP 全局并发上限 2 且下载防静默覆盖、防碰撞 `~/.ssh/config` 导入与 Agent `partial_success` 保护、分离填入与执行动作、修复 `verify`/`build release` 诚实门禁与去重含 scoped 包的离线 SBOM；
+   - ⏳ 真实隔离 OpenSSH 矩阵（PAM / Agent / 黑洞网络 / 100 轮断连）与 `B22` 非 UTF-8 原始字节路径贯穿仍待后续阶段补齐。
 
 ---
 
@@ -45,8 +48,8 @@
 | **字体 / 字号 / 主题 / 跟随系统设置** | **保留，归 Phase 2（M3）** | 属于 V1 既定体验项（见 `PRODUCT.md` / `DESIGN.md`） |
 | **X11 图形转发** | **拆分**：`X01–X05` 实测归 **Phase 1（M0 前置）**；完整 GUI 产品化归 **V1.1/V1.2** | 需本机安装 XQuartz 与真实 Linux GUI 目标 |
 | **SFTP `raw-string`（`B22`）升级** | **提前至 Phase 2（M2）**，不与可选 M5 绑定 | 按 `OPEN_SOURCE_RESEARCH.md` 核验目标 `russh-sftp` 版本与 API |
-| **广播输入（Broadcast Input / MultiExec）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 支持按多窗格标签页切换（`⇧⌘I`），橙色边框 + 状态栏徽标防忘关 |
-| **历史命令与常用片段（History & Snippets）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 右侧可折叠抽屉（`⇧⌘H`），自动过滤敏感词，支持单击回填与双击执行 |
+| **广播输入（Broadcast Input / MultiExec）** | **⏸ V1 已按 H02 禁用（延至后续版本）** | 防止向非目标窗格泄漏无回显密码/OTP；后续须先完成契约与隔离评审 |
+| **历史命令与常用片段（History & Snippets）** | **✅ 已按 Shell Integration 安全架构落地（`6220100`）** | 本地 `zsh` 无侵入 `preexec` + 远端 opt-in `OSC 633`，内存会话隔离、零被动按键采集、单击防注入填入 + `▶` 独立执行 |
 | **SSH `-L` 本地端口转发（Tunneling）** | **✅ 已于 Beta 提前落地（`db2e418`）** | 仅绑定回环 `127.0.0.1`，会话关闭通过 `CancellationToken` 自动回收 |
 | **远程 Linux 资源监控与 `⌘K` 命令面板** | **✅ 已于 Beta 提前落地（`db2e418`）** | 独立只读 SSH 通道每 4s 采样 `/proc` 与 `df`，非 Linux 静默隐藏 |
 | **会话日志录制（Session Logging）** | **暂缓，需先走正式契约变更** | 当前 `contracts/session.md` 禁止持久化终端输入/输出全文，必须先完成受保护契约与 `SECURITY.md` 评审 |
