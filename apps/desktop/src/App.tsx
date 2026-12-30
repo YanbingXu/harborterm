@@ -32,11 +32,14 @@ import {
   updateSplitRatio,
 } from "./splitTree";
 import {
+  clearLegacyPersistedHistory,
   HistoryEntry,
-  loadHistory,
   loadSnippets,
+  Osc633Event,
   recordHistoryCommand,
-  saveHistory,
+  REMOTE_BASH_INTEGRATION_SNIPPET,
+  REMOTE_ZSH_INTEGRATION_SNIPPET,
+  sanitizeCommandForFill,
   saveSnippets,
   SnippetEntry,
 } from "./historyStore";
@@ -584,10 +587,16 @@ export function App() {
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(
     () => settings.historyDrawerOpen
   );
-  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>(() => loadHistory());
+  // H02: Auto-collected history stays strictly in-memory per session (never persisted to localStorage)
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
+  const [shellIntegrationByPane, setShellIntegrationByPane] = useState<Record<string, boolean>>({});
   const [snippets, setSnippets] = useState<SnippetEntry[]>(() => loadSnippets());
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [broadcastByTab, setBroadcastByTab] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    clearLegacyPersistedHistory();
+  }, []);
   const [pendingDeleteProfile, setPendingDeleteProfile] = useState<SshProfile | null>(null);
   const [resourceView, setResourceView] = useState<ResourceMetricsView | null>(null);
   const [resourcePopoverOpen, setResourcePopoverOpen] = useState(false);
@@ -619,7 +628,7 @@ export function App() {
   const [dragHovering, setDragHovering] = useState(false);
 
   const osc7CallbackRef = useRef<(uiPaneId: string, host: string, path: string) => void>(() => {});
-  const userInputCallbackRef = useRef<(uiPaneId: string, data: string) => void>(() => {});
+  const shellIntegrationCallbackRef = useRef<(uiPaneId: string, ev: Osc633Event) => void>(() => {});
   const rightClickPasteRef = useRef<(uiPaneId: string) => void>(() => {});
   const linkActivateRef = useRef<(uiPaneId: string, kind: "url" | "path", value: string) => void>(
     () => {}
@@ -634,8 +643,8 @@ export function App() {
       (uiPaneId, host, path) => {
         osc7CallbackRef.current(uiPaneId, host, path);
       },
-      (uiPaneId, data) => {
-        userInputCallbackRef.current(uiPaneId, data);
+      (uiPaneId, ev) => {
+        shellIntegrationCallbackRef.current(uiPaneId, ev);
       },
       (uiPaneId) => {
         rightClickPasteRef.current(uiPaneId);
@@ -774,12 +783,23 @@ export function App() {
     }
   }, [controller, startupCommands, statsMap, tabs]);
 
-  // H02 (P0 Security): Raw terminal keystrokes must NEVER be passively
-  // recorded into localStorage history or broadcast across split panes because
-  // hidden-echo prompts (sudo, nested ssh, OTP, passphrases) are
-  // indistinguishable from normal commands at the frontend onData layer.
-  userInputCallbackRef.current = (_uiPaneId: string, _data: string) => {
-    // Intentionally disabled in V1 per SECURITY.md & PRODUCT.md.
+  // H02 Shell Integration: Accept ONLY explicit OSC 633 command submission
+  // events from local zsh preexec or opt-in remote Bash/zsh integration.
+  // Kept strictly in memory and bound to the emitting pane/session.
+  shellIntegrationCallbackRef.current = (uiPaneId: string, ev: Osc633Event) => {
+    setShellIntegrationByPane((prev) => (prev[uiPaneId] ? prev : { ...prev, [uiPaneId]: true }));
+    if (ev.kind === "command") {
+      const ownerTab = tabs.find((t) => collectPanes(t.root).some((p) => p.id === uiPaneId));
+      const st = statsMap[uiPaneId];
+      const sessionKey =
+        st?.kind === "ssh" && st.sshInfo
+          ? `${st.sshInfo.username}@${st.sshInfo.host}:${st.sshInfo.port}`
+          : "local";
+      const sessionTitle = ownerTab?.title ?? sessionKey;
+      setHistoryEntries((prev) =>
+        recordHistoryCommand(prev, ev.command, sessionKey, sessionTitle, uiPaneId)
+      );
+    }
   };
 
   rightClickPasteRef.current = (uiPaneId: string) => {
@@ -1921,16 +1941,29 @@ export function App() {
 
   const handleFillCommand = (cmd: string) => {
     if (!activePaneId) return;
-    controller.sendRawInput(activePaneId, cmd);
+    // H02 / CH07: Refuse control chars / newlines so fill can NEVER auto-execute
+    const safe = sanitizeCommandForFill(cmd);
+    if (!safe) return;
+    controller.sendRawInput(activePaneId, safe);
     controller.focusPane(activePaneId);
   };
 
   const handleRunCommand = (cmd: string) => {
     if (!activePaneId) return;
-    controller.sendRawInput(activePaneId, `${cmd}\r`);
+    const safe = sanitizeCommandForFill(cmd);
+    if (!safe) return;
+    controller.sendRawInput(activePaneId, `${safe}\r`);
     controller.focusPane(activePaneId);
     setHistoryEntries((prev) =>
-      recordHistoryCommand(prev, cmd, activeSessionKey, activeTab?.title ?? activeSessionKey)
+      recordHistoryCommand(prev, safe, activeSessionKey, activeTab?.title ?? activeSessionKey, activePaneId)
+    );
+  };
+
+  const handleCopyRemoteIntegration = (shell: "bash" | "zsh") => {
+    const snippet =
+      shell === "zsh" ? REMOTE_ZSH_INTEGRATION_SNIPPET : REMOTE_BASH_INTEGRATION_SNIPPET;
+    void invoke("clipboard_write_text", { text: snippet }).catch(() =>
+      navigator.clipboard.writeText(snippet).catch(() => {})
     );
   };
 
@@ -1967,7 +2000,7 @@ export function App() {
 
   const handleClearHistory = () => {
     setHistoryEntries([]);
-    saveHistory([]);
+    clearLegacyPersistedHistory();
   };
 
   const paletteProfiles: PaletteProfile[] = profiles.map((p) => ({
@@ -2848,6 +2881,8 @@ export function App() {
         <HistoryDrawer
           open={historyDrawerOpen}
           sessionKey={activeSessionKey}
+          shellIntegrationActive={Boolean(activePaneId && shellIntegrationByPane[activePaneId])}
+          isRemoteSsh={activeStats?.kind === "ssh"}
           history={historyEntries}
           snippets={snippets}
           onClose={() => setHistoryDrawerOpen(false)}
@@ -2857,6 +2892,7 @@ export function App() {
           onAddSnippet={handleAddSnippet}
           onDeleteSnippet={handleDeleteSnippet}
           onClearHistory={handleClearHistory}
+          onCopyRemoteIntegration={handleCopyRemoteIntegration}
         />
       </div>
 

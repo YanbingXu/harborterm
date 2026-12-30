@@ -137,6 +137,24 @@ impl PtyManager {
         cmd.env("TERM", "xterm-256color");
         cmd.env("LANG", "en_US.UTF-8");
 
+        // H02 Shell Integration: For interactive local zsh sessions, inject a
+        // read-only temporary ZDOTDIR wrapper that sources the user's real zsh
+        // rc files untouched and registers a `preexec` hook emitting OSC 633;E.
+        // Hidden-echo prompts (sudo/ssh/OTP/REPL/Vim) never invoke preexec.
+        if args.is_empty()
+            && program.is_none()
+            && (shell_prog == "zsh" || shell_prog.ends_with("/zsh"))
+        {
+            if let Some(zdot_dir) = prepare_zsh_shell_integration_dir() {
+                if let Ok(orig) = std::env::var("ZDOTDIR") {
+                    if !orig.is_empty() && orig != zdot_dir.to_string_lossy() {
+                        cmd.env("HARBORTERM_ORIG_ZDOTDIR", orig);
+                    }
+                }
+                cmd.env("ZDOTDIR", zdot_dir.to_string_lossy().as_ref());
+            }
+        }
+
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -578,6 +596,75 @@ impl Drop for PtyManager {
     fn drop(&mut self) {
         self.close_all();
     }
+}
+
+fn prepare_zsh_shell_integration_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("harborterm-zdotdir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let zshenv = r#"typeset -g __ht_env_dir="${HARBORTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -f "$__ht_env_dir/.zshenv" ]] && builtin source "$__ht_env_dir/.zshenv"
+unset __ht_env_dir
+"#;
+    let zprofile = r#"typeset -g __ht_prof_dir="${HARBORTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -f "$__ht_prof_dir/.zprofile" ]] && builtin source "$__ht_prof_dir/.zprofile"
+unset __ht_prof_dir
+"#;
+    let zshrc = r#"typeset -g __ht_rc_dir="${HARBORTERM_ORIG_ZDOTDIR:-$HOME}"
+if [[ -n "$HARBORTERM_ORIG_ZDOTDIR" ]]; then
+  export ZDOTDIR="$HARBORTERM_ORIG_ZDOTDIR"
+else
+  unset ZDOTDIR
+fi
+unset HARBORTERM_ORIG_ZDOTDIR
+[[ -f "$__ht_rc_dir/.zshrc" ]] && builtin source "$__ht_rc_dir/.zshrc"
+unset __ht_rc_dir
+
+autoload -Uz add-zsh-hook 2>/dev/null
+__harborterm_preexec() {
+  local cmd="$1"
+  [[ -z "$cmd" ]] && return
+  [[ "$cmd" == *$'\n'* || "$cmd" == *$'\r'* || "$cmd" == ' '* ]] && return
+  cmd="${cmd//\\/\\\\}"
+  cmd="${cmd//;/\\x3b}"
+  builtin printf '\033]633;E;%s\007' "$cmd"
+}
+__harborterm_precmd() {
+  builtin printf '\033]633;P;ShellIntegration=1\007'
+}
+if (( $+functions[add-zsh-hook] )); then
+  add-zsh-hook preexec __harborterm_preexec
+  add-zsh-hook precmd __harborterm_precmd
+fi
+"#;
+    let zlogin = r#"typeset -g __ht_login_dir="${ZDOTDIR:-$HOME}"
+[[ -f "$__ht_login_dir/.zlogin" ]] && builtin source "$__ht_login_dir/.zlogin"
+unset __ht_login_dir
+"#;
+
+    let write_file = |name: &str, content: &str| -> Option<()> {
+        let p = dir.join(name);
+        if !p.exists() {
+            std::fs::write(&p, content).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Some(())
+    };
+
+    write_file(".zshenv", zshenv)?;
+    write_file(".zprofile", zprofile)?;
+    write_file(".zshrc", zshrc)?;
+    write_file(".zlogin", zlogin)?;
+    Some(dir)
 }
 
 #[cfg(test)]

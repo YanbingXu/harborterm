@@ -4,6 +4,7 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { ITheme, Terminal } from "@xterm/xterm";
 import type { CursorStyle } from "./settings";
+import { Osc633Event, parseOsc633Payload } from "./historyStore";
 
 const FRAME_HEADER_LEN = 36;
 const STATS_THROTTLE_MS = 100;
@@ -154,7 +155,7 @@ export class TerminalController {
   };
   private onStatsChange?: (uiPaneId: string, stats: PaneStats) => void;
   private onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void;
-  private onUserInput?: (uiPaneId: string, data: string) => void;
+  private onShellIntegration?: (uiPaneId: string, event: Osc633Event) => void;
   private onRightClickPaste?: (uiPaneId: string) => void;
   private onLinkActivate?: (uiPaneId: string, kind: "url" | "path", value: string) => void;
   private copyOnSelect = false;
@@ -163,13 +164,13 @@ export class TerminalController {
   constructor(
     onStatsChange?: (uiPaneId: string, stats: PaneStats) => void,
     onOsc7Cwd?: (uiPaneId: string, host: string, path: string) => void,
-    onUserInput?: (uiPaneId: string, data: string) => void,
+    onShellIntegration?: (uiPaneId: string, event: Osc633Event) => void,
     onRightClickPaste?: (uiPaneId: string) => void,
     onLinkActivate?: (uiPaneId: string, kind: "url" | "path", value: string) => void
   ) {
     this.onStatsChange = onStatsChange;
     this.onOsc7Cwd = onOsc7Cwd;
-    this.onUserInput = onUserInput;
+    this.onShellIntegration = onShellIntegration;
     this.onRightClickPaste = onRightClickPaste;
     this.onLinkActivate = onLinkActivate;
   }
@@ -302,6 +303,18 @@ export class TerminalController {
       const parsed = parseOsc7Uri(data);
       if (parsed && !managed.disposed) {
         this.onOsc7Cwd?.(uiPaneId, parsed.host, parsed.path);
+      }
+      return true;
+    });
+
+    // H02 Shell Integration: Listen to standard OSC 633 events emitted by
+    // local zsh preexec or opt-in remote Bash/zsh integration. Never captures
+    // raw onData keystrokes or hidden-echo password/OTP prompts.
+    term.parser.registerOscHandler(633, (data: string) => {
+      if (managed.disposed) return true;
+      const ev = parseOsc633Payload(data);
+      if (ev) {
+        this.onShellIntegration?.(uiPaneId, ev);
       }
       return true;
     });
@@ -557,7 +570,6 @@ export class TerminalController {
     managed.term.onData((data: string) => {
       if (managed.disposed || managed.backendPaneId === 0) return;
       this.writeEncodedInput(managed, data);
-      this.onUserInput?.(managed.uiPaneId, data);
     });
 
     let lastCopiedSelection = "";

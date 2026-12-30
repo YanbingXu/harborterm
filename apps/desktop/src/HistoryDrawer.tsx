@@ -5,6 +5,8 @@ import { IconClose, IconHistory, IconPlus, IconTrash } from "./icons";
 interface HistoryDrawerProps {
   open: boolean;
   sessionKey: string;
+  shellIntegrationActive: boolean;
+  isRemoteSsh: boolean;
   history: HistoryEntry[];
   snippets: SnippetEntry[];
   onClose: () => void;
@@ -14,6 +16,7 @@ interface HistoryDrawerProps {
   onAddSnippet: (label: string, command: string) => void;
   onDeleteSnippet: (id: string) => void;
   onClearHistory: () => void;
+  onCopyRemoteIntegration: (shell: "bash" | "zsh") => void;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -29,6 +32,8 @@ function formatRelativeTime(ts: number): string {
 export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   open,
   sessionKey,
+  shellIntegrationActive,
+  isRemoteSsh,
   history,
   snippets,
   onClose,
@@ -38,6 +43,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   onAddSnippet,
   onDeleteSnippet,
   onClearHistory,
+  onCopyRemoteIntegration,
 }) => {
   const [tab, setTab] = useState<"history" | "snippets">("history");
   const [query, setQuery] = useState("");
@@ -45,6 +51,13 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [showAddSnippet, setShowAddSnippet] = useState(false);
   const [newLabel, setNewLabel] = useState("");
   const [newCmd, setNewCmd] = useState("");
+  const [copiedHint, setCopiedHint] = useState<string | null>(null);
+
+  const handleCopyIntegration = (shell: "bash" | "zsh") => {
+    onCopyRemoteIntegration(shell);
+    setCopiedHint(`已复制 ${shell} 启用命令，右键粘贴到远端终端即可生效`);
+    window.setTimeout(() => setCopiedHint(null), 3500);
+  };
 
   const filteredHistory = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -143,7 +156,38 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
           <div className="list-scroll drawer-list">
             {filteredHistory.length === 0 ? (
               <div className="empty-hint">
-                暂无历史记录。为防止无回显密码/OTP 落盘，V1 默认不自动采集原始终端按键；请在「片段」页手动保存常用命令。
+                {shellIntegrationActive ? (
+                  <>
+                    Shell 集成已就绪（仅当前会话内存保存，关闭标签自动清空）。在终端执行普通命令后会自动记录在这里，无回显密码与 OTP 不会被采集。
+                  </>
+                ) : isRemoteSsh ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <span>
+                      当前远端会话未启用 Shell 集成（OSC 633）。为防无回显密码/OTP 泄漏，不会被动采集按键。可复制下方 1 行命令到远端终端启用（仅内存记录）：
+                    </span>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        className="tb-btn"
+                        onClick={() => handleCopyIntegration("bash")}
+                      >
+                        复制 Bash 启用命令
+                      </button>
+                      <button
+                        className="tb-btn"
+                        onClick={() => handleCopyIntegration("zsh")}
+                      >
+                        复制 zsh 启用命令
+                      </button>
+                    </div>
+                    {copiedHint && (
+                      <span style={{ color: "var(--accent)", fontSize: 11 }}>{copiedHint}</span>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    等待本地 Shell 集成初始化完成… 也可直接切到「片段」页维护常用命令。
+                  </>
+                )}
               </div>
             ) : (
               filteredHistory.map((item) => {
