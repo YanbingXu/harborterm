@@ -9,16 +9,11 @@ import {
   TerminalController,
 } from "./terminalController";
 import {
-  AppearanceMode,
-  CursorStyle,
   DEFAULT_SETTINGS,
-  FONT_PRESETS,
   loadSettings,
   resolveEffectiveTheme,
   saveSettings,
   TerminalSettings,
-  THEME_PRESETS,
-  ThemePresetId,
 } from "./settings";
 import {
   collectPanes,
@@ -45,24 +40,29 @@ import {
 } from "./historyStore";
 import { HistoryDrawer } from "./HistoryDrawer";
 import { CommandPalette, PaletteAction, PaletteProfile } from "./CommandPalette";
+import { SettingsModal } from "./SettingsModal";
 import {
+  IconChevronDown,
+  IconChevronRight,
   IconClose,
   IconDownload,
+  IconDrawerRight,
   IconEdit,
   IconFile,
   IconFolder,
+  IconFolderPlus,
   IconGear,
-  IconHistory,
+  IconJump,
   IconKey,
-  IconLink,
   IconPlus,
   IconRefresh,
   IconSearch,
   IconSidebar,
   IconSplitH,
   IconSplitV,
+  IconStar,
+  IconStarFilled,
   IconTrash,
-  IconUp,
   IconUpload,
 } from "./icons";
 
@@ -584,6 +584,7 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => settings.sidebarWidth);
   const [sidebarDragging, setSidebarDragging] = useState(false);
   const [showHiddenFiles, setShowHiddenFiles] = useState(false);
+  const [editingSftpPath, setEditingSftpPath] = useState(false);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState<boolean>(
     () => settings.historyDrawerOpen
   );
@@ -1853,9 +1854,9 @@ export function App() {
   }, [profiles, searchQuery]);
 
   const groupedProfiles = useMemo(() => {
-    const sections: { title: string; items: SshProfile[] }[] = [];
+    const sections: { title: string; isFav: boolean; items: SshProfile[] }[] = [];
     const favs = filteredProfiles.filter((p) => p.favorite);
-    if (favs.length > 0) sections.push({ title: "★ Favorites", items: favs });
+    if (favs.length > 0) sections.push({ title: "常用", isFav: true, items: favs });
 
     const byGroup = new Map<string, SshProfile[]>();
     for (const p of filteredProfiles) {
@@ -1865,10 +1866,24 @@ export function App() {
       byGroup.set(g, list);
     }
     for (const [title, items] of byGroup.entries()) {
-      sections.push({ title, items });
+      sections.push({ title, isFav: false, items });
     }
     return sections;
   }, [filteredProfiles]);
+
+  const connectedProfileIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const tab of tabs) {
+      for (const pane of collectPanes(tab.root)) {
+        const pid = pane.sshSpec?.profile_id;
+        const st = statsMap[pane.id];
+        if (pid && st?.kind === "ssh" && !st.error) {
+          s.add(pid);
+        }
+      }
+    }
+    return s;
+  }, [tabs, statsMap]);
 
   const triggerProfileConnect = async (
     p: SshProfile,
@@ -1903,13 +1918,6 @@ export function App() {
     } else {
       openSshTab(p);
     }
-  };
-
-  const parentDir = (dir: string) => {
-    if (dir === "/" || !dir) return "/";
-    const trimmed = dir.endsWith("/") ? dir.slice(0, -1) : dir;
-    const idx = trimmed.lastIndexOf("/");
-    return idx <= 0 ? "/" : trimmed.slice(0, idx);
   };
 
   const activeTabPaneCount = activeTab ? countPanes(activeTab.root) : 1;
@@ -2010,6 +2018,7 @@ export function App() {
     port: p.port,
     username: p.username,
     jumpName: p.jump_profile_id ? profileById.get(p.jump_profile_id)?.name : undefined,
+    color: sessionColors[p.id],
   }));
 
   const paletteActions: PaletteAction[] = [
@@ -2093,11 +2102,6 @@ export function App() {
                 role="tab"
                 aria-selected={tab.id === activeTab?.id}
                 className={`tab-item ${tab.id === activeTab?.id ? "tab-active" : ""}`}
-                style={
-                  tab.id === activeTab?.id && tabCustomColor
-                    ? { borderTop: `2px solid ${tabCustomColor}` }
-                    : undefined
-                }
                 onClick={() => setActiveTabId(tab.id)}
                 onMouseDown={(e) => {
                   if (e.button === 1) {
@@ -2136,9 +2140,14 @@ export function App() {
           </button>
         </div>
         <div className="tb-actions">
-          <button className="tb-icon-btn" onClick={openFindBar} title="页内搜索 (⌘F)">
-            <IconSearch size={15} />
+          <button
+            className="tb-icon-btn"
+            onClick={() => setPaletteOpen(true)}
+            title="命令面板 (⌘K)"
+          >
+            <IconSearch size={14} />
           </button>
+          <span className="tb-divider" />
           <button
             className="tb-icon-btn"
             onClick={() => splitActiveTab("horizontal")}
@@ -2156,16 +2165,17 @@ export function App() {
           <button
             className={`tb-icon-btn ${historyDrawerOpen ? "active" : ""}`}
             onClick={() => setHistoryDrawerOpen((v) => !v)}
-            title="历史命令与常用片段 (⇧⌘H)"
+            title="历史与片段 (⇧⌘H)"
           >
-            <IconHistory size={15} />
+            <IconDrawerRight size={15} />
           </button>
+          <span className="tb-divider" />
           <button
             className="tb-icon-btn"
             onClick={() => setSettingsOpen(true)}
             title="偏好设置 (⌘,)"
           >
-            <IconGear size={15} />
+            <IconGear size={14.5} />
           </button>
         </div>
       </header>
@@ -2180,13 +2190,13 @@ export function App() {
                     className={`seg-btn ${sidebarMode === "sessions" ? "active" : ""}`}
                     onClick={() => setSidebarMode("sessions")}
                   >
-                    Sessions
+                    会话
                   </button>
                   <button
                     className={`seg-btn ${sidebarMode === "sftp" ? "active" : ""}`}
                     onClick={() => setSidebarMode("sftp")}
                   >
-                    <span>SFTP</span>
+                    <span>文件 (SFTP)</span>
                     {activeSsh?.sftpReady && <span className="sftp-ready-dot" />}
                   </button>
                 </div>
@@ -2194,13 +2204,18 @@ export function App() {
 
             {sidebarMode === "sessions" ? (
               <div className="sidebar-panel">
-                <div className="panel-toolbar">
-                  <input
-                    className="input-sm"
-                    placeholder="搜索会话 (⌘K)..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                  />
+                <div className="search-toolbar">
+                  <div className="search-input-wrap">
+                    <span className="search-input-icon">
+                      <IconSearch size={12} />
+                    </span>
+                    <input
+                      className="input-sm"
+                      placeholder="筛选主机"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
                   <button
                     className="tb-icon-btn"
                     title="新建 SSH 会话"
@@ -2213,7 +2228,7 @@ export function App() {
                     title="安全导入 ~/.ssh/config"
                     onClick={() => void handleImportSshConfig()}
                   >
-                    <IconDownload size={14} />
+                    <IconDownload size={13.5} />
                   </button>
                 </div>
 
@@ -2221,7 +2236,7 @@ export function App() {
                   <div className="info-banner">
                     <span>{importNotice}</span>
                     <button className="icon-btn" onClick={() => setImportNotice(null)}>
-                      ×
+                      <IconClose size={10} />
                     </button>
                   </div>
                 )}
@@ -2327,10 +2342,10 @@ export function App() {
                   </div>
                 )}
 
-                <div className="list-scroll">
+                <div className="list-scroll sessions-scroll">
                   {groupedProfiles.length === 0 ? (
                     <div className="empty-hint">
-                      No SSH profiles yet. Click "+ SSH" or "Import" (~/.ssh/config).
+                      暂无 SSH 会话。点击右上角 + 新建或导入 ~/.ssh/config。
                     </div>
                   ) : (
                     groupedProfiles.map((section) => {
@@ -2346,21 +2361,71 @@ export function App() {
                               }))
                             }
                           >
-                            <span>
-                              {collapsed ? "▸" : "▾"} {section.title}
+                            <span className="group-header-left">
+                              {collapsed ? (
+                                <IconChevronRight size={10} />
+                              ) : (
+                                <IconChevronDown size={10} />
+                              )}
+                              <span>{section.title}</span>
                             </span>
-                            <span>{section.items.length}</span>
+                            <span className="mono-num">{section.items.length}</span>
                           </button>
                           {!collapsed &&
                             section.items.map((p) => {
-                              const jp = p.jump_profile_id ? profileById.get(p.jump_profile_id) : undefined;
+                              const jp = p.jump_profile_id
+                                ? profileById.get(p.jump_profile_id)
+                                : undefined;
+                              const isOnline = connectedProfileIds.has(p.id);
+                              const dotColor = sessionColors[p.id] ?? "var(--accent)";
+
+                              if (section.isFav) {
+                                return (
+                                  <div key={`fav-${p.id}`} className="fav-compact-row">
+                                    <button
+                                      className="session-color-dot"
+                                      style={{ background: dotColor }}
+                                      title="点击切换会话颜色标识"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        cycleProfileColor(p.id);
+                                      }}
+                                    />
+                                    <button
+                                      className="fav-compact-main"
+                                      onClick={() => void triggerProfileConnect(p, "tab")}
+                                    >
+                                      <span className="fav-compact-name">{p.name}</span>
+                                      {isOnline && <span className="online-dot" title="已连接" />}
+                                    </button>
+                                    <div className="hover-actions">
+                                      <button
+                                        className="icon-btn"
+                                        title="在分屏中打开"
+                                        onClick={() => void triggerProfileConnect(p, "split")}
+                                      >
+                                        <IconSplitH size={12} />
+                                      </button>
+                                      <button
+                                        className="icon-btn fav-on"
+                                        title="取消收藏"
+                                        onClick={async () => {
+                                          await invoke("toggle_favorite", { id: p.id });
+                                          await reloadProfiles();
+                                        }}
+                                      >
+                                        <IconStarFilled size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              }
+
                               return (
                                 <div key={`${section.title}-${p.id}`} className="session-row">
                                   <button
                                     className="session-color-dot"
-                                    style={{
-                                      background: sessionColors[p.id] ?? "var(--accent)",
-                                    }}
+                                    style={{ background: dotColor }}
                                     title="点击切换会话颜色标识"
                                     onClick={(e) => {
                                       e.stopPropagation();
@@ -2368,40 +2433,54 @@ export function App() {
                                     }}
                                   />
                                   <button
-                                    className={`icon-btn ${p.favorite ? "fav-on" : ""}`}
-                                    title="Toggle Favorite"
-                                    onClick={async () => {
-                                      await invoke("toggle_favorite", { id: p.id });
-                                      await reloadProfiles();
-                                    }}
-                                  >
-                                    {p.favorite ? "★" : "☆"}
-                                  </button>
-                                  <button
                                     className="session-main"
                                     onClick={() => void triggerProfileConnect(p, "tab")}
                                   >
                                     <div className="session-name">
                                       <span>{p.name}</span>
-                                      {jp && <span className="jump-badge">via {jp.name}</span>}
-                                      {p.forward_x11 && <span className="jump-badge">X11</span>}
+                                      {isOnline && <span className="online-dot" title="已连接" />}
+                                    </div>
+                                    <div className="session-sub">
+                                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                                        {p.username}@{p.host}:{p.port}
+                                      </span>
+                                      {jp && (
+                                        <span className="session-jump-inline" title={`跳板机: ${jp.name}`}>
+                                          <IconJump size={10} />
+                                          <span>{jp.name}</span>
+                                        </span>
+                                      )}
+                                      {p.forward_x11 && (
+                                        <span className="session-jump-inline">X11</span>
+                                      )}
                                       {startupCommands[p.id]?.trim() && (
                                         <span
-                                          className="jump-badge"
-                                          title={`Startup: ${startupCommands[p.id]}`}
+                                          className="session-jump-inline"
+                                          title={`启动命令: ${startupCommands[p.id]}`}
                                         >
                                           &gt;_
                                         </span>
                                       )}
                                     </div>
-                                    <div className="session-sub">
-                                      {p.username}@{p.host}:{p.port}
-                                    </div>
                                   </button>
                                   <div className="hover-actions">
                                     <button
+                                      className={`icon-btn ${p.favorite ? "fav-on" : ""}`}
+                                      title={p.favorite ? "取消收藏" : "收藏到常用"}
+                                      onClick={async () => {
+                                        await invoke("toggle_favorite", { id: p.id });
+                                        await reloadProfiles();
+                                      }}
+                                    >
+                                      {p.favorite ? (
+                                        <IconStarFilled size={11.5} />
+                                      ) : (
+                                        <IconStar size={11.5} />
+                                      )}
+                                    </button>
+                                    <button
                                       className="icon-btn"
-                                      title="设置登录后自动执行命令 (Startup Command)"
+                                      title="设置启动命令"
                                       onClick={() =>
                                         setEditingStartupProfile({
                                           profile: p,
@@ -2409,15 +2488,16 @@ export function App() {
                                         })
                                       }
                                     >
-                                      <IconEdit size={12} />
+                                      <IconEdit size={11.5} />
                                     </button>
-                                    {(p.auth_method === "key_file" || p.auth_method === "password") && (
+                                    {(p.auth_method === "key_file" ||
+                                      p.auth_method === "password") && (
                                       <button
                                         className="icon-btn"
-                                        title="使用密码 / 密钥口令连接"
+                                        title="使用密码 / 口令连接"
                                         onClick={() => void triggerProfileConnect(p, "tab", true)}
                                       >
-                                        <IconKey size={13} />
+                                        <IconKey size={12} />
                                       </button>
                                     )}
                                     <button
@@ -2425,14 +2505,14 @@ export function App() {
                                       title="在分屏中打开"
                                       onClick={() => void triggerProfileConnect(p, "split")}
                                     >
-                                      <IconSplitH size={13} />
+                                      <IconSplitH size={12} />
                                     </button>
                                     <button
                                       className="icon-btn danger"
                                       title="删除会话配置"
                                       onClick={() => setPendingDeleteProfile(p)}
                                     >
-                                      <IconTrash size={13} />
+                                      <IconTrash size={12} />
                                     </button>
                                   </div>
                                 </div>
@@ -2454,9 +2534,7 @@ export function App() {
                           className="sftp-host-pill"
                           title={`${activeSsh.username}@${activeSsh.host}:${activeSsh.port} · ${activeSsh.sftpStatusNote}`}
                         >
-                          <span
-                            className={`tab-dot ${activeSsh.sftpReady ? "ssh" : "err"}`}
-                          />
+                          <span className={`tab-dot ${activeSsh.sftpReady ? "ssh" : "err"}`} />
                           <span className="sftp-host-text">
                             {activeSsh.username}@{activeSsh.host}:{activeSsh.port}
                           </span>
@@ -2464,7 +2542,7 @@ export function App() {
                         <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
                           {activeSsh.sftpReady && (
                             <button
-                              className={`sftp-pill-btn ${activeSftpState.follow ? "on" : ""}`}
+                              className={`sftp-text-toggle ${activeSftpState.follow ? "on" : ""}`}
                               title={activeSftpState.followStatus}
                               onClick={() => {
                                 const next = !activeSftpState.follow;
@@ -2475,8 +2553,7 @@ export function App() {
                                 }));
                               }}
                             >
-                              <IconLink size={11} />
-                              <span>{activeSftpState.follow ? "跟随" : "暂停"}</span>
+                              {activeSftpState.follow ? "跟随中" : "已暂停"}
                             </button>
                           )}
                           <button
@@ -2484,35 +2561,17 @@ export function App() {
                             title="重连当前 SSH 会话"
                             onClick={handleReconnectActiveSsh}
                           >
-                            <IconRefresh size={13} />
+                            <IconRefresh size={12.5} />
                           </button>
                         </div>
                       </div>
-                      {!activeSsh.sftpReady && (
-                        <div className="follow-status">{activeSsh.sftpStatusNote}</div>
-                      )}
-                    </div>
 
-                    {activeSsh.sftpReady && (
-                      <>
-                        <div className="panel-toolbar">
-                          <button
-                            className="tb-icon-btn"
-                            title="上级目录"
-                            onClick={() =>
-                              void loadSftpDir(
-                                activeStats.backendPaneId,
-                                activeStats.epoch,
-                                parentDir(activeSftpState.path),
-                                { pauseFollow: true }
-                              )
-                            }
-                          >
-                            <IconUp size={13} />
-                          </button>
+                      {activeSsh.sftpReady ? (
+                        editingSftpPath ? (
                           <input
-                            className="input-sm"
-                            style={{ fontFamily: '"SF Mono", Menlo, monospace', fontSize: 11.5 }}
+                            className="input-sm mono-num"
+                            style={{ fontSize: 11.5 }}
+                            autoFocus
                             value={activeSftpState.pathInput}
                             onChange={(e) => {
                               const val = e.target.value;
@@ -2521,114 +2580,96 @@ export function App() {
                                 pathInput: val,
                               }));
                             }}
+                            onBlur={() => setEditingSftpPath(false)}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
+                                setEditingSftpPath(false);
                                 void loadSftpDir(
                                   activeStats.backendPaneId,
                                   activeStats.epoch,
                                   activeSftpState.pathInput,
                                   { pauseFollow: true }
                                 );
+                              } else if (e.key === "Escape") {
+                                setEditingSftpPath(false);
                               }
                             }}
                           />
-                          <button
-                            className="tb-icon-btn"
-                            title="刷新目录"
-                            onClick={() =>
-                              void loadSftpDir(
-                                activeStats.backendPaneId,
-                                activeStats.epoch,
-                                activeSftpState.path
-                              )
-                            }
-                          >
-                            <IconRefresh size={13} />
-                          </button>
-                        </div>
-
-                        <div className="panel-toolbar" style={{ justifyContent: "space-between" }}>
-                          <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
-                            <button
-                              className="tb-btn btn-primary"
-                              onClick={() => void handleUploadFile()}
-                            >
-                              <IconUpload size={12} />
-                              <span>上传</span>
-                            </button>
-                            <button
-                              className="tb-btn"
-                              title="新建远端文件夹"
-                              onClick={() =>
-                                setSftpAction({
-                                  kind: "mkdir",
-                                  paneId: activeStats.backendPaneId,
-                                  epoch: activeStats.epoch,
-                                  remoteDir: activeSftpState.path,
-                                  host: activeSsh.host,
-                                  value: "",
-                                })
-                              }
-                            >
-                              + 文件夹
-                            </button>
-                          </div>
-                          <button
-                            className={`sftp-pill-btn ${showHiddenFiles ? "on" : ""}`}
-                            title="显示 / 隐藏点文件 (.*)"
-                            onClick={() => setShowHiddenFiles((v) => !v)}
-                            style={{ fontFamily: '"SF Mono", Menlo, monospace' }}
-                          >
-                            .*
-                          </button>
-                        </div>
-                        {(transfersByPane[activeStats.backendPaneId]?.length ?? 0) > 1 && (
-                          <button
-                            className="tb-btn"
-                            onClick={() =>
-                              void invoke("sftp_cancel", {
-                                paneId: activeStats.backendPaneId,
-                                transferId: null,
-                              })
-                            }
-                          >
-                            Cancel All
-                          </button>
-                        )}
-
-                        {(transfersByPane[activeStats.backendPaneId] ?? []).map((tx) => (
+                        ) : (
                           <div
-                            key={tx.transfer_id}
-                            className="transfer-bar"
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 6,
+                            className="sftp-breadcrumb-bar"
+                            title="点击目录名跳转，点击空白处编辑路径"
+                            onClick={(e) => {
+                              if (e.target === e.currentTarget) {
+                                updateSftpState(activeSftpKey, (prev) => ({
+                                  ...prev,
+                                  pathInput: prev.path,
+                                }));
+                                setEditingSftpPath(true);
+                              }
                             }}
                           >
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {tx.direction}: {tx.file_name} ({formatBytes(tx.bytes_transferred)})
-                            </span>
                             <button
-                              className="icon-btn"
-                              title="Cancel this transfer"
+                              className={`sftp-crumb-btn ${
+                                activeSftpState.path === "/" ? "current" : ""
+                              }`}
                               onClick={() =>
-                                void invoke("sftp_cancel", {
-                                  paneId: activeStats.backendPaneId,
-                                  transferId: tx.transfer_id,
-                                })
+                                void loadSftpDir(
+                                  activeStats.backendPaneId,
+                                  activeStats.epoch,
+                                  "/",
+                                  { pauseFollow: true }
+                                )
                               }
                             >
-                              ×
+                              /
                             </button>
+                            {activeSftpState.path
+                              .split("/")
+                              .filter(Boolean)
+                              .map((seg, i, arr) => {
+                                const targetPath = "/" + arr.slice(0, i + 1).join("/");
+                                const isLast = i === arr.length - 1;
+                                return (
+                                  <span
+                                    key={targetPath}
+                                    style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
+                                  >
+                                    {i > 0 && (
+                                      <span className="sftp-crumb-sep">
+                                        <IconChevronRight size={9} />
+                                      </span>
+                                    )}
+                                    <button
+                                      className={`sftp-crumb-btn ${isLast ? "current" : ""}`}
+                                      onClick={() =>
+                                        void loadSftpDir(
+                                          activeStats.backendPaneId,
+                                          activeStats.epoch,
+                                          targetPath,
+                                          { pauseFollow: true }
+                                        )
+                                      }
+                                    >
+                                      {seg}
+                                    </button>
+                                  </span>
+                                );
+                              })}
                           </div>
-                        ))}
+                        )
+                      ) : (
+                        <div className="follow-status">{activeSsh.sftpStatusNote}</div>
+                      )}
+                    </div>
+
+                    {activeSsh.sftpReady && (
+                      <>
                         {editNotice && (
                           <div className="info-banner">
                             <span>{editNotice}</span>
                             <button className="icon-btn" onClick={() => setEditNotice(null)}>
-                              ×
+                              <IconClose size={10} />
                             </button>
                           </div>
                         )}
@@ -2641,21 +2682,21 @@ export function App() {
                           .map((ed) => (
                             <div key={ed.edit_id} className="info-banner">
                               <span style={{ wordBreak: "break-all" }}>
-                                Editing: <strong>{ed.display_name}</strong>
+                                编辑中: <strong>{ed.display_name}</strong>
                               </span>
                               <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
                                 <button
                                   className="tb-btn btn-primary"
                                   onClick={() => void handleSaveEdit(ed, false)}
                                 >
-                                  Save Back
+                                  回传
                                 </button>
                                 <button
                                   className="icon-btn"
-                                  title="Discard local copy"
+                                  title="丢弃本地副本"
                                   onClick={() => void handleDiscardEdit(ed)}
                                 >
-                                  ×
+                                  <IconClose size={10} />
                                 </button>
                               </div>
                             </div>
@@ -2674,7 +2715,7 @@ export function App() {
                           </div>
                         )}
 
-                        <div className="list-scroll">
+                        <div className="list-scroll sftp-scroll">
                           {activeSftpState.loading ? (
                             <div className="empty-hint">Loading directory...</div>
                           ) : visibleSftpEntries.length === 0 ? (
@@ -2772,6 +2813,102 @@ export function App() {
                               </div>
                             ))
                           )}
+                        </div>
+
+                        {(transfersByPane[activeStats.backendPaneId] ?? []).map((tx) => {
+                          const pct =
+                            tx.total_bytes && tx.total_bytes > 0
+                              ? Math.min(100, Math.round((tx.bytes_transferred / tx.total_bytes) * 100))
+                              : null;
+                          return (
+                            <div key={tx.transfer_id} className="sftp-tx-strip">
+                              <div className="sftp-tx-row">
+                                <span
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {tx.direction === "upload" ? "上传" : "下载"} {tx.file_name}
+                                </span>
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  <span className="mono-num">
+                                    {pct !== null ? `${pct}%` : formatBytes(tx.bytes_transferred)}
+                                  </span>
+                                  <button
+                                    className="icon-btn"
+                                    style={{ width: 16, height: 16 }}
+                                    title="取消传输"
+                                    onClick={() =>
+                                      void invoke("sftp_cancel", {
+                                        paneId: activeStats.backendPaneId,
+                                        transferId: tx.transfer_id,
+                                      })
+                                    }
+                                  >
+                                    <IconClose size={10} />
+                                  </button>
+                                </span>
+                              </div>
+                              <div className="sftp-tx-track">
+                                <div
+                                  className="sftp-tx-fill"
+                                  style={{ width: `${pct ?? 45}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        <div className="sftp-footer-bar">
+                          <div className="sftp-footer-group">
+                            <button
+                              className="sftp-footer-btn"
+                              onClick={() => void handleUploadFile()}
+                            >
+                              <IconUpload size={12.5} />
+                              <span>上传</span>
+                            </button>
+                            <button
+                              className="tb-icon-btn"
+                              title="新建远端文件夹"
+                              onClick={() =>
+                                setSftpAction({
+                                  kind: "mkdir",
+                                  paneId: activeStats.backendPaneId,
+                                  epoch: activeStats.epoch,
+                                  remoteDir: activeSftpState.path,
+                                  host: activeSsh.host,
+                                  value: "",
+                                })
+                              }
+                            >
+                              <IconFolderPlus size={13.5} />
+                            </button>
+                          </div>
+                          <div className="sftp-footer-group">
+                            <button
+                              className={`sftp-footer-btn mono-num ${showHiddenFiles ? "on" : ""}`}
+                              title="显示 / 隐藏点文件 (.*)"
+                              onClick={() => setShowHiddenFiles((v) => !v)}
+                            >
+                              .*
+                            </button>
+                            <button
+                              className="tb-icon-btn"
+                              title="刷新目录"
+                              onClick={() =>
+                                void loadSftpDir(
+                                  activeStats.backendPaneId,
+                                  activeStats.epoch,
+                                  activeSftpState.path
+                                )
+                              }
+                            >
+                              <IconRefresh size={12.5} />
+                            </button>
+                          </div>
                         </div>
                       </>
                     )}
@@ -2896,7 +3033,7 @@ export function App() {
         />
       </div>
 
-      {/* Bottom Minimal Status Bar (24px) + Remote Resource Monitor */}
+      {/* Quiet 24px Precision Status Bar */}
       <footer className="status-bar">
         <div className="status-group">
           <span className="status-identity">
@@ -2904,6 +3041,7 @@ export function App() {
               className={`tab-dot ${
                 activeStats?.error ? "err" : activeStats?.kind === "ssh" ? "ssh" : ""
               }`}
+              style={{ width: 6, height: 6 }}
             />
             <span>
               {activeSsh
@@ -2912,61 +3050,71 @@ export function App() {
             </span>
           </span>
           {activeTabBroadcast && (
-            <button
-              className="status-pill broadcast"
-              style={{ border: "none", cursor: "pointer" }}
-              onClick={toggleActiveTabBroadcast}
-              title="点击关闭多窗格同步输入 (⇧⌘I)"
-            >
-              同步输入中 ({activeTabPaneCount} 窗格)
-            </button>
+            <>
+              <span className="status-sep">|</span>
+              <button
+                className="status-btn"
+                style={{ color: "var(--broadcast)" }}
+                onClick={toggleActiveTabBroadcast}
+              >
+                同步输入 ({activeTabPaneCount})
+              </button>
+            </>
           )}
         </div>
 
         {settings.showResourceMonitor && resourceView && resourceView.supported && (
           <button
             className="status-btn"
-            title="点击展开远程主机 CPU / 内存 / 磁盘 / 网络详情"
+            title="点击查看远程主机资源详情"
             onClick={() => setResourcePopoverOpen((v) => !v)}
           >
             <span>CPU {resourceView.cpuPct !== null ? `${resourceView.cpuPct}%` : "…"}</span>
+            <span className="status-sep">|</span>
             <span>
               MEM {resourceView.memUsedGb.toFixed(1)}/{resourceView.memTotalGb.toFixed(0)}G
             </span>
+            <span className="status-sep">|</span>
             <span>
-              ↓{formatRate(resourceView.rxKbps)} ↑{formatRate(resourceView.txKbps)}
+              RX {formatRate(resourceView.rxKbps)}  TX {formatRate(resourceView.txKbps)}
             </span>
           </button>
         )}
 
         <div className="status-group" style={{ flexShrink: 0 }}>
           {activeSsh && (
-            <button
-              className="status-btn"
-              title="管理当前 SSH 会话的本地端口转发 (-L)"
-              onClick={() => {
-                setTunnelError(null);
-                void refreshActiveTunnels();
-                setTunnelsOpen(true);
-              }}
-            >
-              Tunnels{activeTunnels.length > 0 ? ` (${activeTunnels.length})` : ""}
-            </button>
+            <>
+              <button
+                className="status-btn"
+                title="管理本地端口转发 (-L)"
+                onClick={() => {
+                  setTunnelError(null);
+                  void refreshActiveTunnels();
+                  setTunnelsOpen(true);
+                }}
+              >
+                转发{activeTunnels.length > 0 ? ` ${activeTunnels.length}` : ""}
+              </button>
+              <span className="status-sep">|</span>
+            </>
           )}
           {activeSsh?.sftpReady && activeSftpKey && (
-            <button
-              className="status-btn"
-              onClick={() => {
-                const next = !activeSftpState.follow;
-                updateSftpState(activeSftpKey, (prev) => ({
-                  ...prev,
-                  follow: next,
-                  followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
-                }));
-              }}
-            >
-              Follow: {activeSftpState.follow ? "ON" : "OFF"}
-            </button>
+            <>
+              <button
+                className="status-btn"
+                onClick={() => {
+                  const next = !activeSftpState.follow;
+                  updateSftpState(activeSftpKey, (prev) => ({
+                    ...prev,
+                    follow: next,
+                    followStatus: next ? "OSC 7 Ready" : "Paused (manual)",
+                  }));
+                }}
+              >
+                跟随: {activeSftpState.follow ? "开" : "关"}
+              </button>
+              <span className="status-sep">|</span>
+            </>
           )}
           <button
             className="status-btn"
@@ -2975,24 +3123,29 @@ export function App() {
           >
             {settings.fontSize}px
           </button>
-          {settings.optionAsMeta && <span className="status-pill">Opt=Meta</span>}
-          {activeRenderer === "webgl" && <span className="status-pill">WebGL</span>}
+          {settings.optionAsMeta && <span className="status-muted-tag">Meta</span>}
+          {activeRenderer === "webgl" && <span className="status-muted-tag">WebGL</span>}
         </div>
 
         {resourcePopoverOpen && resourceView && resourceView.supported && (
           <div className="resource-popover">
-            <div className="res-row-head" style={{ fontWeight: 600 }}>
-              <span>远程主机资源 · {activeSsh?.host}</span>
+            <div className="res-pop-head">
+              <span>远程资源 · {activeSsh?.host}</span>
               <button className="icon-btn" onClick={() => setResourcePopoverOpen(false)}>
                 <IconClose size={11} />
               </button>
             </div>
+            {resourceView.load1m !== null && (
+              <div className="res-row-head">
+                <span className="res-row-label">平均负载</span>
+                <span className="mono-num">{resourceView.load1m.toFixed(2)}</span>
+              </div>
+            )}
             <div>
               <div className="res-row-head">
-                <span>CPU</span>
-                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                <span className="res-row-label">CPU 使用率</span>
+                <span className="mono-num">
                   {resourceView.cpuPct !== null ? `${resourceView.cpuPct}%` : "采样中…"}
-                  {resourceView.load1m !== null ? ` · Load ${resourceView.load1m.toFixed(2)}` : ""}
                 </span>
               </div>
               <div className="res-bar-track">
@@ -3000,15 +3153,15 @@ export function App() {
                   className="res-bar-fill"
                   style={{
                     width: `${resourceView.cpuPct ?? 0}%`,
-                    background: "var(--success)",
+                    background: "var(--accent)",
                   }}
                 />
               </div>
             </div>
             <div>
               <div className="res-row-head">
-                <span>Memory</span>
-                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                <span className="res-row-label">内存占用</span>
+                <span className="mono-num">
                   {resourceView.memUsedGb.toFixed(1)} / {resourceView.memTotalGb.toFixed(1)} GB (
                   {resourceView.memPct}%)
                 </span>
@@ -3016,14 +3169,14 @@ export function App() {
               <div className="res-bar-track">
                 <div
                   className="res-bar-fill"
-                  style={{ width: `${resourceView.memPct}%`, background: "var(--accent)" }}
+                  style={{ width: `${resourceView.memPct}%`, background: "var(--success)" }}
                 />
               </div>
             </div>
             <div>
               <div className="res-row-head">
-                <span>Disk ({resourceView.diskMount})</span>
-                <span style={{ fontFamily: '"SF Mono", Menlo, monospace' }}>
+                <span className="res-row-label">磁盘 ({resourceView.diskMount})</span>
+                <span className="mono-num">
                   {resourceView.diskUsedGb.toFixed(0)} / {resourceView.diskTotalGb.toFixed(0)} GB (
                   {resourceView.diskPct}%)
                 </span>
@@ -3031,23 +3184,21 @@ export function App() {
               <div className="res-bar-track">
                 <div
                   className="res-bar-fill"
-                  style={{ width: `${resourceView.diskPct}%`, background: "var(--broadcast)" }}
+                  style={{ width: `${resourceView.diskPct}%`, background: "var(--text-secondary)" }}
                 />
               </div>
             </div>
             <div
               className="res-row-head"
               style={{
-                color: "var(--text-muted)",
-                fontSize: 10.5,
-                paddingTop: 4,
-                borderTop: "1px solid var(--border)",
+                paddingTop: 8,
+                borderTop: "0.5px solid var(--border)",
               }}
             >
-              <span>
-                Net: ↓ {formatRate(resourceView.rxKbps)} · ↑ {formatRate(resourceView.txKbps)}
+              <span className="res-row-label">网络吞吐</span>
+              <span className="mono-num">
+                RX {formatRate(resourceView.rxKbps)} · TX {formatRate(resourceView.txKbps)}
               </span>
-              <span>4s 只读采样</span>
             </div>
           </div>
         )}
@@ -3300,238 +3451,17 @@ export function App() {
         </div>
       )}
 
-      {/* M3: Appearance, Font & Terminal Settings Modal (⌘,) */}
-      {settingsOpen && (
-        <div className="modal-backdrop" onMouseDown={() => setSettingsOpen(false)}>
-          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
-            <h3>Terminal &amp; Appearance Settings</h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                <span>Appearance</span>
-                <select
-                  className="input-sm"
-                  value={settings.appearance}
-                  onChange={(e) =>
-                    setSettings((prev) => ({
-                      ...prev,
-                      appearance: e.target.value as AppearanceMode,
-                    }))
-                  }
-                >
-                  <option value="system">Follow macOS System</option>
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
-                </select>
-              </label>
-
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                <span>Terminal Color Scheme</span>
-                <select
-                  className="input-sm"
-                  value={settings.themePreset}
-                  onChange={(e) =>
-                    setSettings((prev) => ({
-                      ...prev,
-                      themePreset: e.target.value as ThemePresetId,
-                    }))
-                  }
-                >
-                  <option value="auto">Auto (Match Appearance)</option>
-                  {Object.entries(THEME_PRESETS).map(([id, preset]) => (
-                    <option key={id} value={id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                <span>Font Family</span>
-                <select
-                  className="input-sm"
-                  value={settings.fontFamily}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, fontFamily: e.target.value }))
-                  }
-                >
-                  {FONT_PRESETS.map((fp) => (
-                    <option key={fp.label} value={fp.value}>
-                      {fp.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <div className="form-row">
-                <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                  <span>Font Size ({settings.fontSize}px)</span>
-                  <input
-                    type="range"
-                    min={10}
-                    max={24}
-                    step={1}
-                    value={settings.fontSize}
-                    onChange={(e) =>
-                      setSettings((prev) => ({ ...prev, fontSize: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-                <label style={{ flex: 1, display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                  <span>Line Height ({settings.lineHeight})</span>
-                  <input
-                    type="range"
-                    min={1.1}
-                    max={1.6}
-                    step={0.05}
-                    value={settings.lineHeight}
-                    onChange={(e) =>
-                      setSettings((prev) => ({ ...prev, lineHeight: Number(e.target.value) }))
-                    }
-                  />
-                </label>
-              </div>
-
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-                <span>Cursor Style</span>
-                <select
-                  className="input-sm"
-                  value={settings.cursorStyle}
-                  onChange={(e) =>
-                    setSettings((prev) => ({
-                      ...prev,
-                      cursorStyle: e.target.value as CursorStyle,
-                    }))
-                  }
-                >
-                  <option value="block">Block</option>
-                  <option value="bar">Bar (I-Beam)</option>
-                  <option value="underline">Underline</option>
-                </select>
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.cursorBlink}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, cursorBlink: e.target.checked }))
-                  }
-                />
-                Cursor Blink
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.optionAsMeta}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, optionAsMeta: e.target.checked }))
-                  }
-                />
-                Use Option as Meta Key (Emacs / Vim / tmux)
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.multilinePasteGuard}
-                  onChange={(e) =>
-                    setSettings((prev) => ({
-                      ...prev,
-                      multilinePasteGuard: e.target.checked,
-                    }))
-                  }
-                />
-                Confirm before pasting multi-line text
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.copyOnSelect}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, copyOnSelect: e.target.checked }))
-                  }
-                />
-                Copy on Select (MobaXterm 手感：选中即复制)
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.rightClickPaste}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, rightClickPaste: e.target.checked }))
-                  }
-                />
-                Right-Click Paste (MobaXterm 手感：右键直接粘贴)
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.logHighlight}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, logHighlight: e.target.checked }))
-                  }
-                />
-                Log Keyword Highlighting (自动弱着色 ERROR / WARN / FAILED)
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={settings.showResourceMonitor}
-                  onChange={(e) =>
-                    setSettings((prev) => ({ ...prev, showResourceMonitor: e.target.checked }))
-                  }
-                />
-                Show Remote Server Resource Monitor (Linux CPU / MEM / Net)
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={activeRenderer === "webgl"}
-                  onChange={(e) =>
-                    activePaneId && controller.toggleWebgl(activePaneId, e.target.checked)
-                  }
-                />
-                Enable WebGL GPU Renderer (Current Pane · Advanced)
-              </label>
-
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  fontSize: 12,
-                  opacity: 0.55,
-                  cursor: "not-allowed",
-                }}
-                title="H04: 原文件覆盖在 M5 全部验收通过前强制锁定"
-              >
-                <input type="checkbox" checked={false} disabled />
-                Enable Remote Edit &amp; Explicit Atomic Save Back (Locked · Pending M5)
-              </label>
-            </div>
-            <div className="modal-actions">
-              <button
-                className="tb-btn"
-                onClick={() => setSettings({ ...DEFAULT_SETTINGS })}
-              >
-                Reset Defaults
-              </button>
-              <button
-                className="tb-btn btn-primary"
-                onClick={() => setSettingsOpen(false)}
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* M3: Native macOS Sequoia Split Settings Modal (⌘,) */}
+      <SettingsModal
+        open={settingsOpen}
+        settings={settings}
+        activeRenderer={activeRenderer}
+        canToggleWebgl={Boolean(activePaneId)}
+        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onResetDefaults={() => setSettings({ ...DEFAULT_SETTINGS })}
+        onToggleWebgl={(enabled) => activePaneId && controller.toggleWebgl(activePaneId, enabled)}
+        onClose={() => setSettingsOpen(false)}
+      />
 
       {/* M5: Remote Edit Version Conflict Guard Modal */}
       {editConflict && (

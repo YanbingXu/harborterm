@@ -74,14 +74,14 @@ export const THEME_PRESETS: Record<
   { label: string; uiMode: "dark" | "light"; xterm: ITheme }
 > = {
   "harbor-dark": {
-    label: "Harbor Dark",
+    label: "Graphite Dark",
     uiMode: "dark",
     xterm: {
-      background: "#16181d",
-      foreground: "#e6edf3",
-      cursor: "#58a6ff",
-      selectionBackground: "rgba(88, 166, 255, 0.35)",
-      black: "#21262d",
+      background: "#18181a",
+      foreground: "#e5e5ea",
+      cursor: "#0a84ff",
+      selectionBackground: "rgba(10, 132, 255, 0.30)",
+      black: "#212124",
       red: "#ff7b72",
       green: "#3fb950",
       yellow: "#d29922",

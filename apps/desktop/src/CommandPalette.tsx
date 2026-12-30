@@ -9,6 +9,7 @@ export interface PaletteProfile {
   port: number;
   username: string;
   jumpName?: string;
+  color?: string;
 }
 
 export interface PaletteAction {
@@ -29,9 +30,28 @@ interface CommandPaletteProps {
 }
 
 type PaletteEntry =
-  | { kind: "profile"; id: string; title: string; subtitle: string; badge?: string; profileId: string }
-  | { kind: "action"; id: string; title: string; subtitle: string; shortcut?: string; run: () => void }
-  | { kind: "snippet"; id: string; title: string; subtitle: string; command: string };
+  | {
+      kind: "profile";
+      id: string;
+      title: string;
+      subtitle: string;
+      color?: string;
+      profileId: string;
+    }
+  | {
+      kind: "snippet";
+      id: string;
+      title: string;
+      subtitle: string;
+      command: string;
+    }
+  | {
+      kind: "action";
+      id: string;
+      title: string;
+      subtitle: string;
+      run: () => void;
+    };
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
@@ -54,19 +74,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
   }, [open]);
 
-  const items = useMemo<PaletteEntry[]>(() => {
+  const { profileItems, snippetItems, actionItems, flatItems } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const out: PaletteEntry[] = [];
+    const pOut: PaletteEntry[] = [];
+    const sOut: PaletteEntry[] = [];
+    const aOut: PaletteEntry[] = [];
 
     for (const p of profiles) {
       const hay = `${p.name} ${p.username}@${p.host}:${p.port} ${p.jumpName ?? ""}`.toLowerCase();
       if (!q || hay.includes(q)) {
-        out.push({
+        pOut.push({
           kind: "profile",
           id: `p-${p.id}`,
           title: p.name,
           subtitle: `${p.username}@${p.host}:${p.port}`,
-          badge: p.jumpName ? `via ${p.jumpName}` : "SSH",
+          color: p.color,
           profileId: p.id,
         });
       }
@@ -75,7 +97,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     for (const s of snippets) {
       const hay = `${s.label} ${s.command}`.toLowerCase();
       if (!q || hay.includes(q)) {
-        out.push({
+        sOut.push({
           kind: "snippet",
           id: `s-${s.id}`,
           title: s.label,
@@ -88,25 +110,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     for (const a of actions) {
       const hay = `${a.label} ${a.shortcut ?? ""}`.toLowerCase();
       if (!q || hay.includes(q)) {
-        out.push({
+        aOut.push({
           kind: "action",
           id: `a-${a.id}`,
           title: a.label,
-          subtitle: "快捷动作",
-          shortcut: a.shortcut,
+          subtitle: a.shortcut ?? "",
           run: a.run,
         });
       }
     }
 
-    return out.slice(0, 24);
+    const cappedProfiles = pOut.slice(0, 12);
+    const cappedSnippets = sOut.slice(0, 8);
+    const cappedActions = aOut.slice(0, 8);
+
+    return {
+      profileItems: cappedProfiles,
+      snippetItems: cappedSnippets,
+      actionItems: cappedActions,
+      flatItems: [...cappedProfiles, ...cappedSnippets, ...cappedActions],
+    };
   }, [actions, profiles, query, snippets]);
 
   useEffect(() => {
-    if (selectedIdx >= items.length) {
-      setSelectedIdx(Math.max(0, items.length - 1));
+    if (selectedIdx >= flatItems.length) {
+      setSelectedIdx(Math.max(0, flatItems.length - 1));
     }
-  }, [items.length, selectedIdx]);
+  }, [flatItems.length, selectedIdx]);
 
   if (!open) return null;
 
@@ -122,6 +152,39 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
   };
 
+  let runningIndex = 0;
+
+  const renderGroup = (title: string, entries: PaletteEntry[]) => {
+    if (entries.length === 0) return null;
+    return (
+      <div key={title}>
+        <div className="palette-group-title">{title}</div>
+        {entries.map((item) => {
+          const idx = runningIndex++;
+          return (
+            <button
+              key={item.id}
+              className={`palette-row ${idx === selectedIdx ? "selected" : ""}`}
+              onMouseEnter={() => setSelectedIdx(idx)}
+              onClick={(e) => executeEntry(item, e.altKey)}
+            >
+              <span className="palette-row-left">
+                {item.kind === "profile" && (
+                  <span
+                    className="tab-dot"
+                    style={{ background: item.color ?? "var(--accent)", opacity: 1 }}
+                  />
+                )}
+                <span className="palette-row-title">{item.title}</span>
+              </span>
+              {item.subtitle && <span className="palette-row-sub">{item.subtitle}</span>}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div className="modal-backdrop palette-backdrop" onClick={onClose}>
       <div className="palette-card" onClick={(e) => e.stopPropagation()}>
@@ -130,7 +193,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             className="palette-input"
-            placeholder="搜索 SSH 会话、常用片段或快捷动作…（⌥Enter 分屏打开）"
+            placeholder="搜索会话、片段或命令..."
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -142,47 +205,36 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 onClose();
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setSelectedIdx((i) => (items.length ? (i + 1) % items.length : 0));
+                setSelectedIdx((i) => (flatItems.length ? (i + 1) % flatItems.length : 0));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setSelectedIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+                setSelectedIdx((i) =>
+                  flatItems.length ? (i - 1 + flatItems.length) % flatItems.length : 0
+                );
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                executeEntry(items[selectedIdx], e.altKey);
+                executeEntry(flatItems[selectedIdx], e.altKey);
               }
             }}
           />
-          <kbd className="palette-kbd">ESC</kbd>
+          <span className="palette-esc">ESC</span>
         </div>
 
         <div className="palette-list">
-          {items.length === 0 ? (
+          {flatItems.length === 0 ? (
             <div className="empty-hint" style={{ padding: "16px 12px" }}>
               无匹配结果
             </div>
           ) : (
-            items.map((item, idx) => (
-              <button
-                key={item.id}
-                className={`palette-row ${idx === selectedIdx ? "selected" : ""}`}
-                onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={(e) => executeEntry(item, e.altKey)}
-              >
-                <div className="palette-row-main">
-                  <span className="palette-row-title">{item.title}</span>
-                  <span className="palette-row-sub">{item.subtitle}</span>
-                </div>
-                <span className="palette-row-tag">
-                  {item.kind === "profile"
-                    ? item.badge
-                    : item.kind === "snippet"
-                    ? "片段"
-                    : item.shortcut || "动作"}
-                </span>
-              </button>
-            ))
+            <>
+              {renderGroup("会话", profileItems)}
+              {renderGroup("片段", snippetItems)}
+              {renderGroup("动作", actionItems)}
+            </>
           )}
         </div>
+
+        <div className="palette-footer">↵ 新标签连接 · ⌥↵ 分屏打开 · ↑↓ 选择</div>
       </div>
     </div>
   );
